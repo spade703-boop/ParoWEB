@@ -70,6 +70,8 @@ const state = {
   readAnnouncementVersion: loadReadAnnouncementVersion(),
   communityStats: null,
   communityStatsScope: "community",
+  // 时间范围：recent = 近 7 天（默认），all = 总榜。近 7 天只有全站口径有
+  communityStatsWindow: "recent",
   communityStatsLoading: false,
   // 服务端算好这份数据的时间戳（不是响应到达浏览器的时间）
   communityStatsAt: null,
@@ -135,6 +137,12 @@ const el = {
   communityCookPairList: $("#community-cook-pair-list"),
   resultArea: $('[data-view="draw"] .result-area'),
   statsScopeButtons: $$('[data-stats-scope]'),
+  statsWindowButtons: $$('[data-stats-window]'),
+  statsWindowSwitch: $("#stats-window-switch"),
+  communityAkitoEyebrow: $("#community-akito-eyebrow"),
+  communityToyaEyebrow: $("#community-toya-eyebrow"),
+  communityPairEyebrow: $("#community-pair-eyebrow"),
+  communityCookPairEyebrow: $("#community-cook-pair-eyebrow"),
   communityAkitoList: $("#community-akito-list"),
   communityToyaList: $("#community-toya-list"),
   communityPairList: $("#community-pair-list"),
@@ -1232,13 +1240,36 @@ function communityRankRow(item, position, kind) {
   return row;
 }
 
-function renderCommunityRankList(list, items, kind) {
+function renderCommunityRankList(list, items, kind, emptyMessage = "暂时还没有抽取数据。") {
   if (!list) return;
   if (!items?.length) {
-    list.replaceChildren(emptyBlock("暂时还没有抽取数据。"));
+    list.replaceChildren(emptyBlock(emptyMessage));
     return;
   }
   list.replaceChildren(...items.map((item, index) => communityRankRow(item, index + 1, kind)));
+}
+
+// 榜卡眉标上跟着时间范围走，不然「近 7 天」和「总榜」长得一模一样、看不出在看哪个
+const RANK_EYEBROWS = [
+  ["communityAkitoEyebrow", "AKITO TOP 10"],
+  ["communityToyaEyebrow", "TOYA TOP 10"],
+  ["communityPairEyebrow", "PAIR TOP 10"],
+  ["communityCookPairEyebrow", "COOKING PAIR TOP 10"],
+];
+
+function paintRankEyebrows(recent) {
+  RANK_EYEBROWS.forEach(([key, text]) => {
+    const node = el[key];
+    if (node) node.textContent = recent ? `${text} · 近 7 天` : text;
+  });
+}
+
+// 近 7 天榜只有全站接口返回；「我的数据」和旧响应都没有这个字段，回落到总榜
+function activeRankBlock(stats, personal) {
+  if (!personal && state.communityStatsWindow === "recent" && stats?.recent) {
+    return stats.recent;
+  }
+  return stats;
 }
 
 // 显示的是服务端算好这份数据的时刻。刷新后时间没变 = 这段时间没人抽卡，
@@ -1284,6 +1315,8 @@ function renderCommunityStats(message = null) {
     : "全站排行榜仅统计双方随机抽取；固定模式记录仍会计入总数。";
   // 单人纪录只有全站口径，切到「我的数据」时这句话没有对应内容，整句收起
   el.communityStatsNoteRecord?.classList.toggle("hidden", personal);
+  // 时间范围只有全站有：切到「我的数据」时整组切换隐藏，榜固定走总榜口径
+  el.statsWindowSwitch?.classList.toggle("hidden", personal);
   el.communityTotal.parentElement?.setAttribute("aria-label", personal ? "我的总抽取数" : "全站总抽取数");
   paintStatsUpdated();
   if (message || !state.communityStats) {
@@ -1299,14 +1332,14 @@ function renderCommunityStats(message = null) {
   }
   el.communityTotal.textContent = Number(state.communityStats.total_draws || 0).toLocaleString("zh-CN");
   el.communityRandomTotal.textContent = Number(state.communityStats.random_draws || 0).toLocaleString("zh-CN");
-  renderCommunityRankList(el.communityAkitoList, state.communityStats.akito_top, "akito");
-  renderCommunityRankList(el.communityToyaList, state.communityStats.toya_top, "toya");
-  renderCommunityRankList(el.communityPairList, state.communityStats.pair_top, "pair");
-  renderCommunityRankList(
-    el.communityCookPairList,
-    state.communityStats.cooking_pair_top,
-    "pair",
-  );
+  const block = activeRankBlock(state.communityStats, personal);
+  const recent = block !== state.communityStats;
+  const empty = recent ? "近 7 天还没有抽取数据。" : "暂时还没有抽取数据。";
+  paintRankEyebrows(recent);
+  renderCommunityRankList(el.communityAkitoList, block.akito_top, "akito", empty);
+  renderCommunityRankList(el.communityToyaList, block.toya_top, "toya", empty);
+  renderCommunityRankList(el.communityPairList, block.pair_top, "pair", empty);
+  renderCommunityRankList(el.communityCookPairList, block.cooking_pair_top, "pair", empty);
   renderRecordHolders(state.communityStats);
 }
 
@@ -1848,6 +1881,20 @@ function bindEvents() {
         item.setAttribute("aria-selected", String(active));
       });
       loadCommunityStats();
+    });
+  });
+  // 时间范围切换不用重新抓数据：两套榜在同一个响应里，换的只是拿哪一块来画
+  el.statsWindowButtons.forEach((button) => {
+    button.addEventListener("click", () => {
+      const range = button.dataset.statsWindow;
+      if (!range || range === state.communityStatsWindow) return;
+      state.communityStatsWindow = range;
+      el.statsWindowButtons.forEach((item) => {
+        const active = item.dataset.statsWindow === range;
+        item.classList.toggle("is-active", active);
+        item.setAttribute("aria-selected", String(active));
+      });
+      renderCommunityStats();
     });
   });
   window.addEventListener("hashchange", route);

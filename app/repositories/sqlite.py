@@ -62,6 +62,9 @@ CREATE INDEX IF NOT EXISTS idx_batches_visitor_created
     ON draw_batches(visitor_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_results_batch_position
     ON draw_results(batch_id, position);
+-- 「近 7 天」榜要按时间过滤，没有这条索引就是一次全表扫描。
+CREATE INDEX IF NOT EXISTS idx_results_created_at
+    ON draw_results(created_at);
 
 -- MySekai 群友入口：QQ ↔ 游戏 ID 绑定，以及每次上传的审计记录。
 -- 绑定资料只存公开信息（昵称/队长卡/头像），不存抓包内容。
@@ -1100,7 +1103,106 @@ class SQLiteRepository:
             profile["cooldown_remaining_seconds"] = cooldown_remaining
         return profile
 
-    async def community_stats(self, *, limit: int = 10) -> dict:
+    async def _rankings(
+        self,
+        connection,
+        *,
+        limit: int,
+        since: str | None,
+    ) -> dict:
+        """四张榜。``since`` 为 None 时是全量口径，否则只统计该时刻之后的记录。
+
+        两个口径共用同一套 SQL，只差一个时间过滤条件 —— 排行榜的口径（双方随机、
+        排除特殊结果、做饭榜用 is_cooking）必须一模一样，否则「总榜」和「近 7 天」
+        摆在一起会互相打架。
+        """
+        window = " AND r.created_at >= ?" if since else ""
+        params = (since, limit) if since else (limit,)
+        akito_rows = await (
+            await connection.execute(
+                f"""
+                SELECT r.akito_name AS name, COUNT(*) AS count
+                FROM draw_results r
+                JOIN draw_batches b ON b.id = r.batch_id
+                WHERE b.fixed_side = 'none'
+                  AND r.special_type IS NULL AND r.akito_name IS NOT NULL
+                  {window}
+                GROUP BY r.akito_name
+                ORDER BY count DESC, name COLLATE NOCASE ASC
+                LIMIT ?
+                """,
+                params,
+            )
+        ).fetchall()
+        toya_rows = await (
+            await connection.execute(
+                f"""
+                SELECT r.toya_name AS name, COUNT(*) AS count
+                FROM draw_results r
+                JOIN draw_batches b ON b.id = r.batch_id
+                WHERE b.fixed_side = 'none'
+                  AND r.special_type IS NULL AND r.toya_name IS NOT NULL
+                  {window}
+                GROUP BY r.toya_name
+                ORDER BY count DESC, name COLLATE NOCASE ASC
+                LIMIT ?
+                """,
+                params,
+            )
+        ).fetchall()
+        pair_rows = await (
+            await connection.execute(
+                f"""
+                SELECT r.akito_name, r.toya_name, COUNT(*) AS count
+                FROM draw_results r
+                JOIN draw_batches b ON b.id = r.batch_id
+                WHERE b.fixed_side = 'none'
+                  AND r.special_type IS NULL
+                  AND r.akito_name IS NOT NULL
+                  AND r.toya_name IS NOT NULL
+                  {window}
+                GROUP BY r.akito_name, r.toya_name
+                ORDER BY count DESC, akito_name COLLATE NOCASE ASC, toya_name COLLATE NOCASE ASC
+                LIMIT ?
+                """,
+                params,
+            )
+        ).fetchall()
+        # 「最常被抽到做饭的组合」：口径是双方随机 + 普通做饭（is_cooking），
+        # 不含狐兔饭 —— 那张卡跟「最常出现的组合」并排放，两张榜差就差在这个条件上
+        cooking_pair_rows = await (
+            await connection.execute(
+                f"""
+                SELECT r.akito_name, r.toya_name, COUNT(*) AS count
+                FROM draw_results r
+                JOIN draw_batches b ON b.id = r.batch_id
+                WHERE b.fixed_side = 'none'
+                  AND r.is_cooking = 1
+                  AND r.akito_name IS NOT NULL
+                  AND r.toya_name IS NOT NULL
+                  {window}
+                GROUP BY r.akito_name, r.toya_name
+                ORDER BY count DESC, r.akito_name COLLATE NOCASE ASC, r.toya_name COLLATE NOCASE ASC
+                LIMIT ?
+                """,
+                params,
+            )
+        ).fetchall()
+        return {
+            "akito_top": [dict(row) for row in akito_rows],
+            "toya_top": [dict(row) for row in toya_rows],
+            "pair_top": [dict(row) for row in pair_rows],
+            "cooking_pair_top": [dict(row) for row in cooking_pair_rows],
+        }
+
+    async def community_stats(self, *, limit: int = 10, recent_days: int = 7) -> dict:
+        # 滚动窗口而不是自然日：刚过零点时自然日口径几乎是空的，榜会整片消失。
+        # created_at 存的是 UTC ISO 串（…Z），字符串比较与时间比较等价。
+        since = (
+            (datetime.now(UTC) - timedelta(days=recent_days)).isoformat().replace("+00:00", "Z")
+            if recent_days > 0
+            else None
+        )
         async with self.connect() as connection:
             total_row = await (
                 await connection.execute("SELECT COUNT(*) AS total_draws FROM draw_results")
@@ -1115,72 +1217,10 @@ class SQLiteRepository:
                     """
                 )
             ).fetchone()
-            akito_rows = await (
-                await connection.execute(
-                    """
-                    SELECT r.akito_name AS name, COUNT(*) AS count
-                    FROM draw_results r
-                    JOIN draw_batches b ON b.id = r.batch_id
-                    WHERE b.fixed_side = 'none'
-                      AND r.special_type IS NULL AND r.akito_name IS NOT NULL
-                    GROUP BY r.akito_name
-                    ORDER BY count DESC, name COLLATE NOCASE ASC
-                    LIMIT ?
-                    """,
-                    (limit,),
-                )
-            ).fetchall()
-            toya_rows = await (
-                await connection.execute(
-                    """
-                    SELECT r.toya_name AS name, COUNT(*) AS count
-                    FROM draw_results r
-                    JOIN draw_batches b ON b.id = r.batch_id
-                    WHERE b.fixed_side = 'none'
-                      AND r.special_type IS NULL AND r.toya_name IS NOT NULL
-                    GROUP BY r.toya_name
-                    ORDER BY count DESC, name COLLATE NOCASE ASC
-                    LIMIT ?
-                    """,
-                    (limit,),
-                )
-            ).fetchall()
-            pair_rows = await (
-                await connection.execute(
-                    """
-                    SELECT r.akito_name, r.toya_name, COUNT(*) AS count
-                    FROM draw_results r
-                    JOIN draw_batches b ON b.id = r.batch_id
-                    WHERE b.fixed_side = 'none'
-                      AND r.special_type IS NULL
-                      AND r.akito_name IS NOT NULL
-                      AND r.toya_name IS NOT NULL
-                    GROUP BY r.akito_name, r.toya_name
-                    ORDER BY count DESC, akito_name COLLATE NOCASE ASC, toya_name COLLATE NOCASE ASC
-                    LIMIT ?
-                    """,
-                    (limit,),
-                )
-            ).fetchall()
-            # 「最常被抽到做饭的组合」：口径是双方随机 + 普通做饭（is_cooking），
-            # 不含狐兔饭 —— 那张卡跟「最常出现的组合」并排放，两张榜差就差在这个条件上
-            cooking_pair_rows = await (
-                await connection.execute(
-                    """
-                    SELECT r.akito_name, r.toya_name, COUNT(*) AS count
-                    FROM draw_results r
-                    JOIN draw_batches b ON b.id = r.batch_id
-                    WHERE b.fixed_side = 'none'
-                      AND r.is_cooking = 1
-                      AND r.akito_name IS NOT NULL
-                      AND r.toya_name IS NOT NULL
-                    GROUP BY r.akito_name, r.toya_name
-                    ORDER BY count DESC, r.akito_name COLLATE NOCASE ASC, r.toya_name COLLATE NOCASE ASC
-                    LIMIT ?
-                    """,
-                    (limit,),
-                )
-            ).fetchall()
+            all_time = await self._rankings(connection, limit=limit, since=None)
+            recent = (
+                await self._rankings(connection, limit=limit, since=since) if since else None
+            )
             # 单人纪录：只取最大值，不暴露是谁（访客本来就是匿名 cookie）
             cooking_record_row = await (
                 await connection.execute(
@@ -1213,10 +1253,7 @@ class SQLiteRepository:
         return {
             "total_draws": int(total_row["total_draws"] if total_row else 0),
             "random_draws": int(random_total_row["random_draws"] if random_total_row else 0),
-            "akito_top": [dict(row) for row in akito_rows],
-            "toya_top": [dict(row) for row in toya_rows],
-            "pair_top": [dict(row) for row in pair_rows],
-            "cooking_pair_top": [dict(row) for row in cooking_pair_rows],
+            **all_time,
             # 单人纪录只给数字，不给身份
             "record_holders": {
                 "cooking": int(cooking_record_row["top"] or 0) if cooking_record_row else 0,
@@ -1224,6 +1261,12 @@ class SQLiteRepository:
                     row["special_type"]: int(row["top"] or 0) for row in special_record_rows
                 },
             },
+            # 近 N 天榜：和全量榜同口径，只多一个时间过滤。
+            # 放在同一次调用里返回，是为了跟全量榜共用那份 60 秒缓存 ——
+            # 拆成两个接口就是两把锁、两份扫描。
+            "recent": (
+                {"days": recent_days, "since": since, **recent} if recent else None
+            ),
         }
 
     async def _migrate_bindings_to_multi_role(self, connection) -> None:

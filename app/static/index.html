@@ -248,34 +248,39 @@
           <button type="button" class="stats-switch__button is-active" data-stats-scope="community" role="tab" aria-selected="true">全站汇总</button>
           <button type="button" class="stats-switch__button" data-stats-scope="personal" role="tab" aria-selected="false">我的数据</button>
         </div>
+        <!-- 时间范围：只有全站口径有「近 7 天」，切到「我的数据」时整组隐藏 -->
+        <div class="stats-switch" id="stats-window-switch" role="tablist" aria-label="时间范围">
+          <button type="button" class="stats-switch__button is-active" data-stats-window="recent" role="tab" aria-selected="true">近 7 天</button>
+          <button type="button" class="stats-switch__button" data-stats-window="all" role="tab" aria-selected="false">总榜</button>
+        </div>
         <p class="community-updated" id="community-updated" role="status" aria-live="polite"></p>
       </div>
 
       <div class="community-rank-grid">
         <section class="community-rank-card community-rank-card--akito" aria-labelledby="community-akito-title">
           <div class="community-rank-card__head">
-            <p class="eyebrow">AKITO TOP 10</p>
+            <p class="eyebrow" id="community-akito-eyebrow">AKITO TOP 10</p>
             <h2 id="community-akito-title"><span class="k">彰人</span>派生</h2>
           </div>
           <ol class="community-rank-list" id="community-akito-list"></ol>
         </section>
         <section class="community-rank-card community-rank-card--toya" aria-labelledby="community-toya-title">
           <div class="community-rank-card__head">
-            <p class="eyebrow">TOYA TOP 10</p>
+            <p class="eyebrow" id="community-toya-eyebrow">TOYA TOP 10</p>
             <h2 id="community-toya-title"><span class="t">冬弥</span>派生</h2>
           </div>
           <ol class="community-rank-list" id="community-toya-list"></ol>
         </section>
         <section class="community-rank-card community-rank-card--pair" aria-labelledby="community-pair-title">
           <div class="community-rank-card__head">
-            <p class="eyebrow">PAIR TOP 10</p>
+            <p class="eyebrow" id="community-pair-eyebrow">PAIR TOP 10</p>
             <h2 id="community-pair-title">最常出现的组合</h2>
           </div>
           <ol class="community-rank-list" id="community-pair-list"></ol>
         </section>
         <section class="community-rank-card community-rank-card--cook-pair" aria-labelledby="community-cook-pair-title">
           <div class="community-rank-card__head">
-            <p class="eyebrow">COOKING PAIR TOP 10</p>
+            <p class="eyebrow" id="community-cook-pair-eyebrow">COOKING PAIR TOP 10</p>
             <h2 id="community-cook-pair-title">最常被抽到做饭的组合</h2>
           </div>
           <ol class="community-rank-list" id="community-cook-pair-list"></ol>

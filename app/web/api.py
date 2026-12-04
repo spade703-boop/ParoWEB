@@ -212,37 +212,54 @@ async def get_community_stats(request: Request, response: Response) -> dict:
         lambda: services.repository.community_stats(limit=10)
     )
     snapshot = services.catalog.snapshot
+
+    def decorate(block: dict) -> dict:
+        return {
+            "akito_top": [
+                {**item, "avatar_url": snapshot.avatars["akito"].get(item["name"])}
+                for item in block["akito_top"]
+            ],
+            "toya_top": [
+                {**item, "avatar_url": snapshot.avatars["toya"].get(item["name"])}
+                for item in block["toya_top"]
+            ],
+            "pair_top": [
+                {
+                    **item,
+                    "akito_avatar_url": snapshot.avatars["akito"].get(item["akito_name"]),
+                    "toya_avatar_url": snapshot.avatars["toya"].get(item["toya_name"]),
+                }
+                for item in block["pair_top"]
+            ],
+            "cooking_pair_top": [
+                {
+                    **item,
+                    "akito_avatar_url": snapshot.avatars["akito"].get(item["akito_name"]),
+                    "toya_avatar_url": snapshot.avatars["toya"].get(item["toya_name"]),
+                }
+                for item in block["cooking_pair_top"]
+            ],
+        }
+
+    recent = stats.get("recent")
     return {
         # 这份数据真正算出来的时刻；命中缓存时是缓存生成的那一刻
         "generated_at": generated_at,
         "total_draws": stats["total_draws"],
         "random_draws": stats["random_draws"],
-        "akito_top": [
-            {**item, "avatar_url": snapshot.avatars["akito"].get(item["name"])}
-            for item in stats["akito_top"]
-        ],
-        "toya_top": [
-            {**item, "avatar_url": snapshot.avatars["toya"].get(item["name"])}
-            for item in stats["toya_top"]
-        ],
-        "pair_top": [
-            {
-                **item,
-                "akito_avatar_url": snapshot.avatars["akito"].get(item["akito_name"]),
-                "toya_avatar_url": snapshot.avatars["toya"].get(item["toya_name"]),
-            }
-            for item in stats["pair_top"]
-        ],
-        "cooking_pair_top": [
-            {
-                **item,
-                "akito_avatar_url": snapshot.avatars["akito"].get(item["akito_name"]),
-                "toya_avatar_url": snapshot.avatars["toya"].get(item["toya_name"]),
-            }
-            for item in stats["cooking_pair_top"]
-        ],
+        **decorate(stats),
         # 单人纪录只有全站口径；个人侧不返回，"我的数据"下那三张卡自动隐藏
         "record_holders": stats["record_holders"],
+        # 近 7 天榜与全量榜同口径，只是多一个时间过滤；跟全量榜一起算、一起缓存
+        "recent": (
+            {
+                "days": recent["days"],
+                "since": recent["since"],
+                **decorate(recent),
+            }
+            if recent
+            else None
+        ),
     }
 
 

@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 import json
 import re
 import sys
@@ -367,6 +367,8 @@ async def test_community_stats_are_aggregated(client: httpx.AsyncClient) -> None
     payload = empty.json()
     # generated_at 是这份数据算出来的时刻，每次都不一样，单独断言
     generated_at = payload.pop("generated_at")
+    # 近 7 天榜的窗口起点跟着"现在"走，单独断言
+    recent_since = payload.pop("recent")["since"]
     assert payload == {
         "total_draws": 0,
         "random_draws": 0,
@@ -377,6 +379,7 @@ async def test_community_stats_are_aggregated(client: httpx.AsyncClient) -> None
         "record_holders": {"cooking": 0, "specials": {}},
     }
     assert generated_at
+    assert recent_since
 
     catalog = (await client.get("/api/v1/catalog")).json()
     fixed_name = catalog["akito"][0]["name"]
@@ -408,6 +411,55 @@ async def test_community_stats_are_aggregated(client: httpx.AsyncClient) -> None
     assert personal.status_code == 200
     assert personal.json()["total_draws"] == 6
     assert personal.json()["random_draws"] == 3
+
+
+async def test_recent_rankings_only_count_the_last_seven_days(settings: Settings) -> None:
+    """近 7 天榜和总榜同口径，只多一个时间过滤 —— 老记录只出现在总榜里。"""
+    repository = SQLiteRepository(settings.database_path)
+    await repository.initialize()
+    now = datetime.now(UTC)
+    old = (now - timedelta(days=8)).isoformat().replace("+00:00", "Z")
+    fresh = (now - timedelta(days=1)).isoformat().replace("+00:00", "Z")
+    async with repository.connect() as connection:
+        await connection.execute(
+            "INSERT INTO visitors(id, token_hash, created_at, last_seen_at) VALUES (?, ?, ?, ?)",
+            ("visitor", "token", old, old),
+        )
+        # 次数故意不同：同次数时榜单按名称排，断言会跟着排序规则变
+        for batch_id, created_at, name, hits in (
+            ("old", old, "老派生", 2),
+            ("new", fresh, "新派生", 1),
+        ):
+            await connection.execute(
+                """
+                INSERT INTO draw_batches(id, visitor_id, requested_count, fixed_side, fixed_name, created_at)
+                VALUES (?, ?, ?, 'none', NULL, ?)
+                """,
+                (batch_id, "visitor", hits, created_at),
+            )
+            for position in range(1, hits + 1):
+                await connection.execute(
+                    """
+                    INSERT INTO draw_results(
+                        id, batch_id, position, akito_name, toya_name,
+                        is_cooking, special_type, special_asset, counts_as_cooking, created_at
+                    )
+                    VALUES (?, ?, ?, ?, '冬弥', 0, NULL, NULL, 0, ?)
+                    """,
+                    (f"{batch_id}-{position}", batch_id, position, name, created_at),
+                )
+        await connection.commit()
+
+    stats = await repository.community_stats(limit=10)
+    assert [(item["name"], item["count"]) for item in stats["akito_top"]] == [
+        ("老派生", 2),
+        ("新派生", 1),
+    ]
+    assert [(item["name"], item["count"]) for item in stats["recent"]["akito_top"]] == [("新派生", 1)]
+    assert stats["recent"]["days"] == 7
+    # 组合榜口径一致：老组合同样只留在总榜
+    assert [item["akito_name"] for item in stats["pair_top"]] == ["老派生", "新派生"]
+    assert [item["akito_name"] for item in stats["recent"]["pair_top"]] == ["新派生"]
 
 
 async def test_personal_report_includes_all_history_and_cooking_pairs(client: httpx.AsyncClient, monkeypatch) -> None:
