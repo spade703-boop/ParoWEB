@@ -14,6 +14,8 @@ from app.domain.models import CatalogSnapshot, EggCategory, SpecialOutcome
 
 logger = logging.getLogger(__name__)
 IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp")
+# 可选文件：{别名: 正式名}。和 paro_pools.json 放同一目录（线上是 /bot-data/paro/）。
+ALIAS_FILE = "paro_aliases.json"
 
 # 多图轮换：主图 `狐&兔` + 变体 `狐&兔_2` / `狐&兔_3`，与 Bot 侧命名规则一致。
 _VARIANT_RE = re.compile(r"^(?P<base>.+?)(?:_(?P<index>\d+))?$")
@@ -49,7 +51,11 @@ class CatalogService:
         return self._snapshot
 
     def _content_signature(self) -> tuple[tuple[str, int, int], ...]:
-        paths = [self.content_dir / "paro_pools.json", self.content_dir / "paro_config.json"]
+        paths = [
+            self.content_dir / "paro_pools.json",
+            self.content_dir / "paro_config.json",
+            self.content_dir / ALIAS_FILE,
+        ]
         image_root = self.images_dir / "paro_avatars"
         if image_root.exists():
             paths.extend(path for path in image_root.rglob("*") if path.is_file())
@@ -87,6 +93,11 @@ class CatalogService:
     def _load_validated(self) -> CatalogSnapshot:
         pools_bytes = (self.content_dir / "paro_pools.json").read_bytes()
         config_bytes = (self.content_dir / "paro_config.json").read_bytes()
+        # 别名文件是可选的，读不到就当没有，不要因此把整份目录判为无效。
+        try:
+            alias_bytes = (self.content_dir / ALIAS_FILE).read_bytes()
+        except OSError:
+            alias_bytes = b""
         try:
             pools = json.loads(pools_bytes)
             config = json.loads(config_bytes)
@@ -95,6 +106,7 @@ class CatalogService:
 
         akito_pool = self._validate_pool(pools, "akito_pool")
         toya_pool = self._validate_pool(pools, "toya_pool")
+        name_aliases = self._parse_aliases(alias_bytes, set(akito_pool) | set(toya_pool))
         categories = self._validate_categories(config)
         outcomes = tuple(
             outcome
@@ -117,7 +129,7 @@ class CatalogService:
             outcome.id: self._stem_urls(outcome.asset_dir, outcome.assets)
             for outcome in outcomes
         }
-        digest = hashlib.sha256(pools_bytes + b"\0" + config_bytes).hexdigest()[:16]
+        digest = hashlib.sha256(pools_bytes + b"\0" + config_bytes + b"\0" + alias_bytes).hexdigest()[:16]
         return CatalogSnapshot(
             version=digest,
             akito_pool=akito_pool,
@@ -126,7 +138,54 @@ class CatalogService:
             avatars=avatars,
             special_assets=special_assets,
             special_variant_urls=special_variant_urls,
+            name_aliases=name_aliases,
         )
+
+    def _parse_aliases(
+        self, raw_bytes: bytes, pool_names: set[str]
+    ) -> dict[str, str]:
+        """把 {别名: 正式名} 展平成单跳映射。
+
+        坏文件、坏条目一律「忽略这一条」，不抛错——别名是锦上添花的东西，
+        不值得为了它把派生池的热重载一起冻结（那样会静默停在旧快照）。
+        """
+        if not raw_bytes:
+            return {}
+        try:
+            raw = json.loads(raw_bytes)
+        except ValueError:
+            logger.warning("%s 无法解析，别名已停用", ALIAS_FILE, exc_info=True)
+            return {}
+        if not isinstance(raw, dict):
+            logger.warning("%s 必须是 {别名: 正式名} 对象，别名已停用", ALIAS_FILE)
+            return {}
+
+        chain = {
+            str(key).strip(): str(value).strip()
+            for key, value in raw.items()
+            if isinstance(value, str) and str(key).strip() and str(value).strip()
+        }
+        resolved: dict[str, str] = {}
+        for alias, target in chain.items():
+            if alias == target:
+                continue
+            if alias in pool_names:
+                # 正式名优先：池里已经有这个条目，就不该再把它当别名。
+                logger.warning("别名 %s 与池中正式名重名，已忽略", alias)
+                continue
+            seen = {alias}
+            current = target
+            while current in chain and current not in pool_names:
+                if current in seen:
+                    current = ""
+                    break
+                seen.add(current)
+                current = chain[current]
+            if not current or current not in pool_names:
+                logger.warning("别名 %s 指向的 %s 不在池里，已忽略", alias, target)
+                continue
+            resolved[alias] = current
+        return resolved
 
     def _stem_urls(
         self, folder: str, assets: tuple[str, ...]

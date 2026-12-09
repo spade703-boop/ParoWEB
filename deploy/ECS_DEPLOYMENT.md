@@ -55,6 +55,72 @@ sudo chmod 640 data/announcements.json
 
 这些命令也可用于修复误执行 `chown -R akitoya /opt/paro-web` 后的数据库权限，不修改记录内容。之后直接编辑 `data/announcements.json`；用临时文件替换公告时，保留组 `10001` 的读取权限。
 
+## 派生素材的权限（FinalShell 用 akitoya 上传）
+
+`/akito_bot/data` 归 `akitoya`，容器跑在 `10001:10001`，读文件**只能走 other 位**。SFTP 默认落 644 没问题，
+但 umask 一变就会静默坏掉——而且坏得很难看：JSON 不可读时热重载失败会**保留旧快照**，
+连 `/healthz` 都还是绿的，页面只是数据冻住。
+
+上传完跑一次（`X` 只给目录补执行位，不会把目录变成 644）：
+
+```bash
+sudo chmod -R a+rX /akito_bot/data/paro /akito_bot/data/images/paro_avatars
+```
+
+想让以后上传的文件自动带 other 读权，再给目录加默认 ACL：
+
+```bash
+sudo find /akito_bot/data/paro /akito_bot/data/images/paro_avatars -type d -exec setfacl -d -m o::rx {} +
+```
+
+⚠️ `setfacl` 是冒号语法，写成 chmod 的 `o+rX` 会报「Option -m: 无效的参数」。
+⚠️ 默认 ACL **挡不住 umask**（内核先 `mode & ~umask` 再与默认 ACL 求交），所以上面那条 `chmod` 还是要跑。
+
+以容器身份确认真能读（这是 ground truth，别只看 `ls`）：
+
+```bash
+sudo docker exec --user 10001 paro-web sh -c 'cat /bot-data/paro/paro_pools.json >/dev/null && echo JSON-OK'
+sudo docker exec --user 10001 paro-web sh -c 'find /bot-data/images/paro_avatars -type f ! -readable | wc -l'
+```
+
+## 派生改名（含旧名别名）
+
+改名要动四处，顺序无所谓，但**都做完再验收**：
+
+1. `paro_pools.json` 里把旧名换成新名（原位替换，别动格式）；
+2. 头像按新名重命名（扩展名保持 `.png` / `.jpg` / `.jpeg`）；
+3. 旧名写进 `paro_aliases.json`（可选，但只要你希望旧写法继续能用就必须有）；
+4. 历史记录要不要追溯 —— 不迁就让旧名留在记录页（图由别名兜底），要迁就备份后 `UPDATE`。
+
+```bash
+cp -a /akito_bot/data/paro/paro_pools.json /akito_bot/data/paro/paro_pools.json.bak-$(date +%Y%m%d-%H%M%S)
+sed -i 's/"旧名"/"新名"/' /akito_bot/data/paro/paro_pools.json
+chmod 644 /akito_bot/data/paro/paro_pools.json
+cd /akito_bot/data/images/paro_avatars && mv 彰人/旧名.png 彰人/新名.png
+```
+
+⚠️ `sed -i` 是「写临时文件再改名」，权限可能被 umask 改掉，所以后面那条 `chmod 644` 不能省。
+
+别名文件（键是旧名，值是**池里的正式名**）：
+
+```bash
+printf '{"冬7彰": "长青彰", "冬7冬": "长青冬"}\n' > /akito_bot/data/paro/paro_aliases.json && chmod 644 /akito_bot/data/paro/paro_aliases.json
+```
+
+验收：
+
+```bash
+sudo docker exec paro-web python -c 'import json;d=json.load(open("/bot-data/paro/paro_aliases.json"));print(d)'
+curl -fsS -H 'Host: akitoya.top' http://127.0.0.1:8000/api/v1/catalog | grep -c '新名'
+```
+
+最后别忘 Bot 侧发一次「重载配置 数据」——`paro_pools.json` / `paro_aliases.json` 在 Bot 里都是进程内存缓存，
+不发就在群里还是旧名、旧名也不认。
+
+⚠️ 改名**不会追溯** `draw_results`：那张表存的是抽卡当时的名字。要让记录页、趣味数据榜统一成新名，
+得先 `sqlite3.backup` 备份，再按列 `UPDATE`（`akito_name` / `toya_name` 分开改）；改完趣味数据有 60 秒缓存。
+
+
 ## 上线初期异常记录清理
 
 维护命令默认只读，口径为：`2026-09-24T00:00:00Z` 至 `2026-09-27T00:00:00Z` 内，同一匿名访客固定同一方、同一名称，同时满足任一 UTC 整点小时达到 300 条结果、总量达到 800 条、首条到末条跨度达到 60 分钟。它只处理固定模式，不会处理双方随机记录。

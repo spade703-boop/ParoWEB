@@ -302,3 +302,30 @@ def test_invalid_count(snapshot: CatalogSnapshot, count: int) -> None:
 )
 def test_adaptive_cooldown_tiers(daily_results: int, expected_seconds: int) -> None:
     assert cooldown_for_daily_results(daily_results) == expected_seconds
+
+
+def test_fuzzy_match_resolves_an_alias_before_matching() -> None:
+    aliases = {"冬7彰": "长青彰"}
+    pool = ["长青彰", "长青冬"]
+    assert fuzzy_match("冬7彰", pool, aliases) == "长青彰"
+    assert fuzzy_match("  冬7彰 ", pool, aliases) == "长青彰"
+    # 不在别名表里的旧写法仍然按原规则报错，别名不会变成通配。
+    with pytest.raises(DomainError) as error:
+        fuzzy_match("冬7", pool, aliases)
+    assert error.value.code == "invalid_fixed_name"
+
+
+def test_fixed_draw_accepts_an_alias_and_stores_the_canonical_name(
+    snapshot: CatalogSnapshot,
+) -> None:
+    aliased = replace(snapshot, name_aliases={"冬7": "黑百合"})
+
+    results = draw_results(
+        aliased,
+        1,
+        fixed_side="akito",
+        fixed_name="冬7",
+        rng=FakeRandom([0.5]),
+    )
+
+    assert results[0].akito_name == "黑百合"

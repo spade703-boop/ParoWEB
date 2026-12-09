@@ -681,7 +681,7 @@ html.no-js .picker__panel { display: none; }
 .update-card h2 { margin: 18px 0 9px; font-family: var(--font-serif); font-size: 23px; line-height: 1.35; }
 .update-card p { min-height: 48px; margin: 0; color: var(--muted); font-size: 13px; line-height: 1.75; }
 .update-card__footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 20px; }
-.update-card__tags, .update-dialog__tags { display: flex; flex-wrap: wrap; gap: 6px; }
+.update-card__tags { display: flex; flex-wrap: wrap; gap: 6px; }
 .update-tag { padding: 5px 9px; border-radius: 999px; background: var(--paper-deep); color: var(--muted); font-size: 11px; }
 .update-card__arrow { flex: none; color: var(--faint); }
 .update-card__arrow svg { width: 15px; height: 15px; }
@@ -694,7 +694,6 @@ html.no-js .picker__panel { display: none; }
 .update-dialog__summary { margin: 22px 0 0; color: var(--muted); font-size: 14px; line-height: 1.8; }
 .update-dialog__details { display: flex; flex-direction: column; gap: 13px; margin: 20px 0 0; padding-left: 21px; color: var(--ink); font-size: 13.5px; line-height: 1.8; }
 .update-dialog__details li::marker { color: var(--akito); }
-.update-dialog__tags { margin-top: 22px; }
 
 /* ---------- 趣味派生数据 ---------- */
 

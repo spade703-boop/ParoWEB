@@ -78,8 +78,8 @@ def _serialize_profile(profile: dict, snapshot) -> dict:
                     if outcome
                     else cooking_category_id if item["is_cooking"] else None
                 ),
-                "akito_avatar_url": snapshot.avatars["akito"].get(item["akito_name"]) if item["akito_name"] else None,
-                "toya_avatar_url": snapshot.avatars["toya"].get(item["toya_name"]) if item["toya_name"] else None,
+                "akito_avatar_url": snapshot.avatar_for("akito", item["akito_name"]),
+                "toya_avatar_url": snapshot.avatar_for("toya", item["toya_name"]),
                 "special_label": outcome.label if outcome else None,
                 "special_message": outcome.message if outcome else None,
                 "special_layout": outcome.layout if outcome else None,
@@ -96,34 +96,34 @@ def _serialize_profile(profile: dict, snapshot) -> dict:
         "cooking_count": profile["cooking_count"],
         "special_counts": special_counts,
         "akito_top": [
-            {**item, "avatar_url": snapshot.avatars["akito"].get(item["name"])}
+            {**item, "avatar_url": snapshot.avatar_for("akito", item["name"])}
             for item in profile["akito_top"]
         ],
         "toya_top": [
-            {**item, "avatar_url": snapshot.avatars["toya"].get(item["name"])}
+            {**item, "avatar_url": snapshot.avatar_for("toya", item["name"])}
             for item in profile["toya_top"]
         ],
         "pair_top": [
             {
                 **item,
-                "akito_avatar_url": snapshot.avatars["akito"].get(item["akito_name"]),
-                "toya_avatar_url": snapshot.avatars["toya"].get(item["toya_name"]),
+                "akito_avatar_url": snapshot.avatar_for("akito", item["akito_name"]),
+                "toya_avatar_url": snapshot.avatar_for("toya", item["toya_name"]),
             }
             for item in profile["pair_top"]
         ],
         "cooking_pairs": [
             {
                 **item,
-                "akito_avatar_url": snapshot.avatars["akito"].get(item["akito_name"]),
-                "toya_avatar_url": snapshot.avatars["toya"].get(item["toya_name"]),
+                "akito_avatar_url": snapshot.avatar_for("akito", item["akito_name"]),
+                "toya_avatar_url": snapshot.avatar_for("toya", item["toya_name"]),
             }
             for item in profile["cooking_pairs"]
         ],
         "cooking_pair_top": [
             {
                 **item,
-                "akito_avatar_url": snapshot.avatars["akito"].get(item["akito_name"]),
-                "toya_avatar_url": snapshot.avatars["toya"].get(item["toya_name"]),
+                "akito_avatar_url": snapshot.avatar_for("akito", item["akito_name"]),
+                "toya_avatar_url": snapshot.avatar_for("toya", item["toya_name"]),
             }
             for item in profile["cooking_pair_top"]
         ],
@@ -155,11 +155,28 @@ async def get_catalog(request: Request, response: Response) -> dict:
         "version": snapshot.version,
         "max_draw_count": 3,
         "akito": [
-            {"name": name, "avatar_url": snapshot.avatars["akito"].get(name)}
+            {
+                "name": name,
+                "avatar_url": snapshot.avatar_for("akito", name),
+                # 旧名当同义词用：选择器拿它匹配关键词，选中后仍然提交正式名。
+                "aliases": [
+                    alias
+                    for alias, canonical in snapshot.name_aliases.items()
+                    if canonical == name
+                ],
+            }
             for name in snapshot.akito_pool
         ],
         "toya": [
-            {"name": name, "avatar_url": snapshot.avatars["toya"].get(name)}
+            {
+                "name": name,
+                "avatar_url": snapshot.avatar_for("toya", name),
+                "aliases": [
+                    alias
+                    for alias, canonical in snapshot.name_aliases.items()
+                    if canonical == name
+                ],
+            }
             for name in snapshot.toya_pool
         ],
         "egg_categories": [
@@ -216,26 +233,26 @@ async def get_community_stats(request: Request, response: Response) -> dict:
     def decorate(block: dict) -> dict:
         return {
             "akito_top": [
-                {**item, "avatar_url": snapshot.avatars["akito"].get(item["name"])}
+                {**item, "avatar_url": snapshot.avatar_for("akito", item["name"])}
                 for item in block["akito_top"]
             ],
             "toya_top": [
-                {**item, "avatar_url": snapshot.avatars["toya"].get(item["name"])}
+                {**item, "avatar_url": snapshot.avatar_for("toya", item["name"])}
                 for item in block["toya_top"]
             ],
             "pair_top": [
                 {
                     **item,
-                    "akito_avatar_url": snapshot.avatars["akito"].get(item["akito_name"]),
-                    "toya_avatar_url": snapshot.avatars["toya"].get(item["toya_name"]),
+                    "akito_avatar_url": snapshot.avatar_for("akito", item["akito_name"]),
+                    "toya_avatar_url": snapshot.avatar_for("toya", item["toya_name"]),
                 }
                 for item in block["pair_top"]
             ],
             "cooking_pair_top": [
                 {
                     **item,
-                    "akito_avatar_url": snapshot.avatars["akito"].get(item["akito_name"]),
-                    "toya_avatar_url": snapshot.avatars["toya"].get(item["toya_name"]),
+                    "akito_avatar_url": snapshot.avatar_for("akito", item["akito_name"]),
+                    "toya_avatar_url": snapshot.avatar_for("toya", item["toya_name"]),
                 }
                 for item in block["cooking_pair_top"]
             ],
@@ -344,26 +361,26 @@ async def get_personal_stats(request: Request, response: Response) -> dict:
         "total_draws": profile["draw_count"],
         "random_draws": profile["random_draw_count"],
         "akito_top": [
-            {**item, "avatar_url": snapshot.avatars["akito"].get(item["name"])}
+            {**item, "avatar_url": snapshot.avatar_for("akito", item["name"])}
             for item in profile["akito_top"]
         ],
         "toya_top": [
-            {**item, "avatar_url": snapshot.avatars["toya"].get(item["name"])}
+            {**item, "avatar_url": snapshot.avatar_for("toya", item["name"])}
             for item in profile["toya_top"]
         ],
         "pair_top": [
             {
                 **item,
-                "akito_avatar_url": snapshot.avatars["akito"].get(item["akito_name"]),
-                "toya_avatar_url": snapshot.avatars["toya"].get(item["toya_name"]),
+                "akito_avatar_url": snapshot.avatar_for("akito", item["akito_name"]),
+                "toya_avatar_url": snapshot.avatar_for("toya", item["toya_name"]),
             }
             for item in profile["pair_top"]
         ],
         "cooking_pair_top": [
             {
                 **item,
-                "akito_avatar_url": snapshot.avatars["akito"].get(item["akito_name"]),
-                "toya_avatar_url": snapshot.avatars["toya"].get(item["toya_name"]),
+                "akito_avatar_url": snapshot.avatar_for("akito", item["akito_name"]),
+                "toya_avatar_url": snapshot.avatar_for("toya", item["toya_name"]),
             }
             for item in profile["cooking_pair_top"]
         ],

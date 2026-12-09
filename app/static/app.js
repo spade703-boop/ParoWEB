@@ -179,7 +179,6 @@ const el = {
   updateDialogDate: $("#update-dialog-date"),
   updateDialogSummary: $("#update-dialog-summary"),
   updateDialogDetails: $("#update-dialog-details"),
-  updateDialogTags: $("#update-dialog-tags"),
 };
 
 const mqMobilePool = window.matchMedia("(max-width: 899px)");
@@ -441,7 +440,12 @@ function pickerMatches() {
   const query = el.pickerSearch.value.trim().toLowerCase();
   const all = pickerOptions();
   if (!query) return all;
-  return all.filter((item) => item.name.toLowerCase().includes(query));
+  // 旧名（别名）也能搜到；选中后提交的仍是 item.name，不会把旧名写进请求。
+  return all.filter(
+    (item) =>
+      item.name.toLowerCase().includes(query) ||
+      (item.aliases || []).some((alias) => String(alias).toLowerCase().includes(query)),
+  );
 }
 
 function isPickerOpen() {
@@ -1182,9 +1186,6 @@ function openAnnouncement(item) {
       node.textContent = detail;
       return node;
     }),
-  );
-  el.updateDialogTags.replaceChildren(
-    ...(item.tags || []).map((tag) => span("update-tag", tag)),
   );
   el.updateDialog.showModal();
   markAnnouncementRead(item);

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import random
-from typing import Protocol, Sequence, TypeVar
+from typing import Mapping, Protocol, Sequence, TypeVar
 
 from .models import CatalogSnapshot, DomainError, DrawResult, FixedSide
 
@@ -15,8 +15,20 @@ class RandomSource(Protocol):
     def random(self) -> float: ...
 
 
-def fuzzy_match(name: str, pool: Sequence[str]) -> str:
-    query = name.strip().casefold()
+def resolve_alias(name: str, aliases: Mapping[str, str] | None) -> str:
+    """把输入里的旧名换成正名；不是别名就原样返回（顺手去掉首尾空白）。"""
+    query = name.strip()
+    if not aliases:
+        return query
+    return aliases.get(query, query)
+
+
+def fuzzy_match(
+    name: str,
+    pool: Sequence[str],
+    aliases: Mapping[str, str] | None = None,
+) -> str:
+    query = resolve_alias(name, aliases).casefold()
     exact = [entry for entry in pool if entry.casefold() == query]
     if exact:
         return exact[0]
@@ -39,8 +51,8 @@ def resolve_fixed_name(snapshot: CatalogSnapshot, fixed_side: FixedSide, fixed_n
     if not fixed_name or not fixed_name.strip():
         raise DomainError("missing_fixed_name", "请选择要固定的派生")
     if fixed_side == "akito":
-        return fuzzy_match(fixed_name, snapshot.akito_pool), None
-    return None, fuzzy_match(fixed_name, snapshot.toya_pool)
+        return fuzzy_match(fixed_name, snapshot.akito_pool, snapshot.name_aliases), None
+    return None, fuzzy_match(fixed_name, snapshot.toya_pool, snapshot.name_aliases)
 
 
 def draw_results(

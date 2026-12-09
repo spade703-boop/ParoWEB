@@ -47,6 +47,9 @@ class CatalogSnapshot:
     # 特殊结果 id -> assets 槽位 -> {候选图 stem: URL}（主图排在前面）。
     # 抽卡时每个槽位各挑一张存进记录；槽位各自轮换，不会把「狐+兔」挤成一张。
     special_variant_urls: dict[str, dict[str, dict[str, str]]]
+    # 别名 -> 正式名（已展平成单跳）。只有「指定派生」和查头像用它，
+    # 池子里不会有别名条目，别名也不会被抽到。
+    name_aliases: dict[str, str] = field(default_factory=dict)
 
     @property
     def special_outcomes(self) -> tuple[SpecialOutcome, ...]:
@@ -55,6 +58,24 @@ class CatalogSnapshot:
             for category in self.egg_categories
             for outcome in category.outcomes
         )
+
+    def canonical_name(self, name: str | None) -> str | None:
+        """别名换成正名；不是别名就原样返回。"""
+        if not name:
+            return None
+        return self.name_aliases.get(name, name)
+
+    def avatar_for(self, side: Side, name: str | None) -> str | None:
+        """按名字查头像；查不到时用别名兜一层。
+
+        历史记录存的是抽卡当时的名字，改名后会出现「名字在库里、图在池里」的错位，
+        这里用别名把它接上，避免老记录退化成首字方块。
+        """
+        if not name:
+            return None
+        table = self.avatars.get(side, {})
+        url = table.get(name)
+        return url if url is not None else table.get(self.canonical_name(name))
 
     def outcome_map(self) -> dict[str, SpecialOutcome]:
         return {outcome.id: outcome for outcome in self.special_outcomes}

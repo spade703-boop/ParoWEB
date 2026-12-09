@@ -404,3 +404,79 @@ def test_failed_hot_reload_keeps_previous_snapshot(tmp_path) -> None:
 
     assert current is previous
     assert current.version == previous.version
+
+
+def _write_aliases(root, aliases) -> None:
+    (root / "paro_aliases.json").write_text(
+        json.dumps(aliases, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+
+def test_alias_maps_an_old_name_to_its_pool_entry(tmp_path) -> None:
+    _write_catalog(tmp_path, akito_pool=["长青彰", "彰人二"])
+    _write_aliases(tmp_path, {"冬7彰": "长青彰"})
+
+    snapshot = CatalogService(tmp_path).snapshot
+
+    assert snapshot.name_aliases == {"冬7彰": "长青彰"}
+    assert snapshot.canonical_name("冬7彰") == "长青彰"
+    assert snapshot.canonical_name("彰人二") == "彰人二"
+    assert snapshot.canonical_name(None) is None
+    # 别名不进池子，否则会被抽到。
+    assert "冬7彰" not in snapshot.akito_pool
+
+
+def test_alias_chain_is_flattened_and_cycles_are_dropped(tmp_path) -> None:
+    _write_catalog(tmp_path, akito_pool=["长青彰"])
+    _write_aliases(tmp_path, {"冬7彰": "旧彰", "旧彰": "长青彰", "甲": "乙", "乙": "甲"})
+
+    snapshot = CatalogService(tmp_path).snapshot
+
+    assert snapshot.name_aliases["冬7彰"] == "长青彰"
+    assert "甲" not in snapshot.name_aliases
+    assert "乙" not in snapshot.name_aliases
+
+
+def test_alias_outside_pool_or_shadowing_a_pool_name_is_ignored(tmp_path) -> None:
+    _write_catalog(tmp_path, akito_pool=["长青彰", "冬7彰"])
+    _write_aliases(tmp_path, {"冬7彰": "长青彰", "无名": "也不存在"})
+
+    snapshot = CatalogService(tmp_path).snapshot
+
+    assert snapshot.name_aliases == {}
+
+
+def test_broken_alias_file_keeps_the_pool_usable(tmp_path) -> None:
+    _write_catalog(tmp_path)
+    (tmp_path / "paro_aliases.json").write_text("{ nope", encoding="utf-8")
+
+    snapshot = CatalogService(tmp_path).snapshot
+
+    assert snapshot.akito_pool == ("彰人一",)
+    assert snapshot.name_aliases == {}
+
+
+def test_alias_file_change_is_hot_reloaded(tmp_path) -> None:
+    _write_catalog(tmp_path, akito_pool=["长青彰"])
+    service = CatalogService(tmp_path)
+    assert service.snapshot.name_aliases == {}
+
+    _write_aliases(tmp_path, {"冬7彰": "长青彰"})
+
+    assert service.snapshot.name_aliases == {"冬7彰": "长青彰"}
+
+
+def test_avatar_for_falls_back_to_the_alias_target(tmp_path) -> None:
+    _write_catalog(tmp_path, akito_pool=["长青彰"])
+    _write_aliases(tmp_path, {"冬7彰": "长青彰"})
+    image = tmp_path / "images" / "paro_avatars" / "彰人" / "长青彰.png"
+    image.parent.mkdir(parents=True)
+    image.write_bytes(b"png")
+
+    snapshot = CatalogService(tmp_path).snapshot
+
+    current = snapshot.avatar_for("akito", "长青彰")
+    assert current is not None and current.startswith("/content/彰人/长青彰.png")
+    assert snapshot.avatar_for("akito", "冬7彰") == current
+    assert snapshot.avatar_for("akito", None) is None
