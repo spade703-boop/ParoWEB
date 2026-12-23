@@ -2423,6 +2423,38 @@ class MysekaiService:
             game_user_id=binding["game_user_id"],
             mysekai_uploaded_at_ms=int(time.time() * 1000),
         )
+        try:
+            previous_birthdays = {
+                int(item["party_id"]): item
+                for item in await self.repository.list_mysekai_birthday_states(
+                    server, binding["game_user_id"]
+                )
+            }
+        except Exception:  # 旧进度读不到时按「没有旧值」处理，不能拖垮上传
+            previous_birthdays = {}
+            logger.warning("生日旧进度读取失败", exc_info=True)
+        progressed_party_ids: set[int] = set()
+        for birthday in birthdays:
+            party_id = birthday.get("party_id")
+            obtained = birthday.get("obtained")
+            if party_id is None or obtained is None:
+                continue
+            try:
+                party_id = int(party_id)
+                progress = int(obtained) + int(birthday.get("dropped") or 0)
+            except (TypeError, ValueError):
+                continue
+            previous = previous_birthdays.get(party_id)
+            if previous is None:
+                # 首次见到这个 party：没有旧值可比，只有确实有进度或掉落才算这一轮
+                if progress > 0 or birthday.get("targets"):
+                    progressed_party_ids.add(party_id)
+                continue
+            previous_progress = int(previous.get("obtained") or 0) + int(
+                previous.get("dropped") or 0
+            )
+            if progress != previous_progress:
+                progressed_party_ids.add(party_id)
         for birthday in birthdays:
             if birthday.get("party_id") is None or birthday.get("obtained") is None:
                 continue
@@ -2517,172 +2549,193 @@ class MysekaiService:
         watch_result = {"status": "skipped", "message": "本次未触发浇水监听"}
         # 已经在用网页看板的 QQ，群里不再重复播报，只写看板事件。
         web_board = await self.repository.is_mysekai_watch_presence_fresh(qq)
-        if watch_on and result.birthday and event_kind in {"birthday_delivery", "manual"}:
+        if watch_on and event_kind in {"birthday_delivery", "manual"}:
+            watch_birthdays = []
+            for candidate in birthdays:
+                try:
+                    candidate_party_id = int(candidate.get("party_id"))
+                except (TypeError, ValueError):
+                    continue
+                if candidate_party_id in progressed_party_ids:
+                    watch_birthdays.append(candidate)
+            if not watch_birthdays and result.birthday:
+                # 进度没变化（重复上传 / 快照）时沿用旧口径：仍拿主对象判重
+                watch_birthdays = [result.birthday]
+            watch_results: list[dict] = []
             watch_result = {"status": "unknown", "message": "缺少当前活动进度，无法识别轮次"}
-            round_key = str(result.birthday.get("round_key") or "")
-            if round_key:
-                # 每轮都入库便于查询；只有命中稀有才播报，避免连续浇水刷屏。
-                has_targets = bool(result.birthday.get("targets"))
-                push_png = (
-                    await self._render_push(body, watch_material_ids)
-                    if has_targets else None
-                )
-                claimed = False
-                if not has_targets:
-                    claimed = await self.repository.claim_mysekai_water_round(
-                        binding["game_user_id"], round_key
+            for birthday in watch_birthdays:
+                watch_result = {"status": "unknown", "message": "缺少当前活动进度，无法识别轮次"}
+                round_key = str(birthday.get("round_key") or "")
+                if round_key:
+                    # 每轮都入库便于查询；只有命中稀有才播报，避免连续浇水刷屏。
+                    has_targets = bool(birthday.get("targets"))
+                    push_png = (
+                        await self._render_push(body, watch_material_ids)
+                        if has_targets else None
                     )
-                    watch_result = {
-                        "status": "recorded" if claimed else "duplicate",
-                        "message": "本轮已记录，未发现监听材料" if claimed
-                        else "这一轮已经记录过",
-                    }
-                    if claimed:
-                        # 没出稀有也要在群里说一声，附上已浇轮次与检查时间。
-                        empty_rounds = (
-                            await self.repository.mysekai_water_round_stats(
-                                binding["game_user_id"],
-                                since=await self.repository.mysekai_water_watch_enabled_at(
-                                    qq
-                                ),
-                            )
-                        )["rounds"]
-                        empty_id = str(uuid.uuid5(
+                    claimed = False
+                    if not has_targets:
+                        claimed = await self.repository.claim_mysekai_water_round(
+                            binding["game_user_id"], round_key
+                        )
+                        watch_result = {
+                            "status": "recorded" if claimed else "duplicate",
+                            "message": "本轮已记录，未发现监听材料" if claimed
+                            else "这一轮已经记录过",
+                        }
+                        if claimed:
+                            # 没出稀有也要在群里说一声，附上已浇轮次与检查时间。
+                            empty_rounds = (
+                                await self.repository.mysekai_water_round_stats(
+                                    binding["game_user_id"],
+                                    since=await self.repository.mysekai_water_watch_enabled_at(
+                                        qq
+                                    ),
+                                )
+                            )["rounds"]
+                            empty_id = str(uuid.uuid5(
+                                uuid.NAMESPACE_URL,
+                                f"mysekai:{server}:{binding['game_user_id']}:{round_key}:empty",
+                            ))
+                            if web_board:
+                                watch_result = {
+                                    "status": "web",
+                                    "message": "已推送到你的浇水看板",
+                                }
+                            else:
+                                empty_status, empty_message = await self._push_rare(
+                                    upload_id=empty_id,
+                                    qq=qq,
+                                    game_user_id=binding["game_user_id"],
+                                    nickname=binding.get("nickname"),
+                                    birthday={
+                                        **birthday,
+                                        "observation_kind": "delivery"
+                                        if event_kind == "birthday_delivery"
+                                        else "snapshot",
+                                    },
+                                    rare_png=None,
+                                    rounds=empty_rounds,
+                                    checked_at=datetime.now(timezone.utc)
+                                    .isoformat()
+                                    .replace("+00:00", "Z"),
+                                )
+                                watch_result = {
+                                    "status": empty_status,
+                                    "message": empty_message,
+                                }
+                            try:
+                                await self.repository.add_mysekai_watch_event(
+                                    qq=qq,
+                                    game_user_id=binding["game_user_id"],
+                                    round_key=round_key,
+                                    kind="empty",
+                                    rounds=empty_rounds,
+                                )
+                            except Exception:
+                                logger.warning("浇水看板事件写入失败", exc_info=True)
+                    elif not push_png:
+                        watch_result = {
+                            "status": "failed",
+                            "message": "检测到稀有材料，但点位图生成失败，请重试",
+                        }
+                    else:
+                        claimed = await self.repository.claim_mysekai_water_round(
+                            binding["game_user_id"], round_key
+                        )
+                        if not claimed:
+                            watch_result = {"status": "duplicate", "message": "这一轮已经播报过"}
+                    if has_targets and push_png and claimed:
+                        await self.repository.mark_mysekai_water_round_matched(
+                            binding["game_user_id"], round_key
+                        )
+                        notification_id = str(uuid.uuid5(
                             uuid.NAMESPACE_URL,
-                            f"mysekai:{server}:{binding['game_user_id']}:{round_key}:empty",
+                            f"mysekai:{server}:{binding['game_user_id']}:{round_key}",
                         ))
                         if web_board:
-                            watch_result = {
-                                "status": "web",
-                                "message": "已推送到你的浇水看板",
-                            }
+                            rare_status, rare_message = "web", "已推送到你的浇水看板"
                         else:
-                            empty_status, empty_message = await self._push_rare(
-                                upload_id=empty_id,
+                            rare_status, rare_message = await self._push_rare(
+                                upload_id=notification_id,
                                 qq=qq,
                                 game_user_id=binding["game_user_id"],
                                 nickname=binding.get("nickname"),
                                 birthday={
-                                    **result.birthday,
+                                    **birthday,
                                     "observation_kind": "delivery"
                                     if event_kind == "birthday_delivery"
                                     else "snapshot",
                                 },
-                                rare_png=None,
-                                rounds=empty_rounds,
-                                checked_at=datetime.now(timezone.utc)
-                                .isoformat()
-                                .replace("+00:00", "Z"),
+                                rare_png=push_png,
                             )
-                            watch_result = {
-                                "status": empty_status,
-                                "message": empty_message,
-                            }
+                        watch_result = {"status": rare_status, "message": rare_message}
+                        # 图片和事件无论走群还是看板都要留一份。
+                        image_name = None
+                        try:
+                            watch_dir = (
+                                self.settings.database_path.parent / "watch"
+                            )
+                            watch_dir.mkdir(parents=True, exist_ok=True)
+                            image_name = f"{notification_id}.png"
+                            (watch_dir / image_name).write_bytes(
+                                _board_thumbnail(push_png)
+                            )
+                        except OSError:
+                            logger.warning("浇水看板图片写入失败", exc_info=True)
+                            image_name = None
                         try:
                             await self.repository.add_mysekai_watch_event(
                                 qq=qq,
                                 game_user_id=binding["game_user_id"],
                                 round_key=round_key,
-                                kind="empty",
-                                rounds=empty_rounds,
+                                kind="rare",
+                                targets=list(birthday.get("targets") or []),
+                                image_path=image_name,
+                                rounds=(
+                                    await self.repository.mysekai_water_round_stats(
+                                        binding["game_user_id"],
+                                        since=await self.repository.mysekai_water_watch_enabled_at(qq),
+                                    )
+                                )["rounds"],
                             )
                         except Exception:
                             logger.warning("浇水看板事件写入失败", exc_info=True)
-                elif not push_png:
-                    watch_result = {
-                        "status": "failed",
-                        "message": "检测到稀有材料，但点位图生成失败，请重试",
-                    }
-                else:
-                    claimed = await self.repository.claim_mysekai_water_round(
-                        binding["game_user_id"], round_key
-                    )
-                    if not claimed:
-                        watch_result = {"status": "duplicate", "message": "这一轮已经播报过"}
-                if has_targets and push_png and claimed:
-                    await self.repository.mark_mysekai_water_round_matched(
-                        binding["game_user_id"], round_key
-                    )
-                    notification_id = str(uuid.uuid5(
-                        uuid.NAMESPACE_URL,
-                        f"mysekai:{server}:{binding['game_user_id']}:{round_key}",
-                    ))
-                    if web_board:
-                        rare_status, rare_message = "web", "已推送到你的浇水看板"
-                    else:
-                        rare_status, rare_message = await self._push_rare(
-                            upload_id=notification_id,
-                            qq=qq,
-                            game_user_id=binding["game_user_id"],
-                            nickname=binding.get("nickname"),
-                            birthday={
-                                **result.birthday,
-                                "observation_kind": "delivery"
-                                if event_kind == "birthday_delivery"
-                                else "snapshot",
-                            },
-                            rare_png=push_png,
-                        )
-                    watch_result = {"status": rare_status, "message": rare_message}
-                    # 图片和事件无论走群还是看板都要留一份。
-                    image_name = None
-                    try:
-                        watch_dir = (
-                            self.settings.database_path.parent / "watch"
-                        )
-                        watch_dir.mkdir(parents=True, exist_ok=True)
-                        image_name = f"{notification_id}.png"
-                        (watch_dir / image_name).write_bytes(
-                            _board_thumbnail(push_png)
-                        )
-                    except OSError:
-                        logger.warning("浇水看板图片写入失败", exc_info=True)
-                        image_name = None
-                    try:
-                        await self.repository.add_mysekai_watch_event(
-                            qq=qq,
-                            game_user_id=binding["game_user_id"],
-                            round_key=round_key,
-                            kind="rare",
-                            targets=list(result.birthday.get("targets") or []),
-                            image_path=image_name,
-                            rounds=(
-                                await self.repository.mysekai_water_round_stats(
-                                    binding["game_user_id"],
-                                    since=await self.repository.mysekai_water_watch_enabled_at(qq),
+                        # 每个 QQ 只留最近 3 张稀有图，事件本身保留。
+                        try:
+                            stale_images = (
+                                await self.repository.prune_mysekai_watch_images(
+                                    qq, keep=3
                                 )
-                            )["rounds"],
-                        )
-                    except Exception:
-                        logger.warning("浇水看板事件写入失败", exc_info=True)
-                    # 每个 QQ 只留最近 3 张稀有图，事件本身保留。
-                    try:
-                        stale_images = (
-                            await self.repository.prune_mysekai_watch_images(
-                                qq, keep=3
                             )
-                        )
-                        for stale in stale_images:
-                            try:
-                                (
-                                    self.settings.database_path.parent
-                                    / "watch"
-                                    / stale
-                                ).unlink(missing_ok=True)
-                            except OSError:
-                                logger.warning(
-                                    "浇水看板旧图删除失败 %s", stale, exc_info=True
-                                )
-                    except Exception:
-                        logger.warning("浇水看板图片清理失败", exc_info=True)
-                    if not web_board and rare_status != "sent":
-                        await self.repository.release_mysekai_water_round(
-                            binding["game_user_id"], round_key
-                        )
-                        logger.warning(
-                            "mysekai rare push failed upload_id=%s reason=%s",
-                            upload_id, rare_message,
-                        )
+                            for stale in stale_images:
+                                try:
+                                    (
+                                        self.settings.database_path.parent
+                                        / "watch"
+                                        / stale
+                                    ).unlink(missing_ok=True)
+                                except OSError:
+                                    logger.warning(
+                                        "浇水看板旧图删除失败 %s", stale, exc_info=True
+                                    )
+                        except Exception:
+                            logger.warning("浇水看板图片清理失败", exc_info=True)
+                        if not web_board and rare_status != "sent":
+                            await self.repository.release_mysekai_water_round(
+                                binding["game_user_id"], round_key
+                            )
+                            logger.warning(
+                                "mysekai rare push failed upload_id=%s reason=%s",
+                                upload_id, rare_message,
+                            )
+                watch_results.append(watch_result)
+            if watch_results:
+                settled = [
+                    item for item in watch_results
+                    if item["status"] != "duplicate"
+                ]
+                watch_result = settled[-1] if settled else watch_results[-1]
         if result.kind == "birthday_delivery":
             return {
                 "kind": "birthday_delivery",

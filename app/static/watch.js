@@ -109,8 +109,9 @@ function escapeHtml(value) {
 }
 
 async function loadInitial() {
+  // history=0：打开看板时不回放以前的记录，只从当前最新一条之后开始接收。
   const response = await fetch(
-    `/api/v1/mysekai/watch/feed?qq=${encodeURIComponent(QQ)}&t=${encodeURIComponent(TOKEN)}&after=0`
+    `/api/v1/mysekai/watch/feed?qq=${encodeURIComponent(QQ)}&t=${encodeURIComponent(TOKEN)}&after=0&history=0`
   );
   const payload = await response.json().catch(() => ({}));
   if (!response.ok) {
@@ -122,25 +123,20 @@ async function loadInitial() {
     ? "浇水监听开启中"
     : "浇水监听当前已关闭（开启后才会记录轮次）";
   renderRoles(payload.roles);
-  for (const event of payload.events || []) {
-    lastId = Math.max(lastId, event.id);
-    renderEvent(event);
-  }
-  if (!(payload.events || []).length) {
-    const empty = document.createElement("div");
-    empty.className = "empty";
-    empty.textContent =
-      "还没有记录到浇水轮次。进游戏浇一次水，这里会实时出现；"
-      + "如果浇过水仍没有，检查抓包 App 是否被系统冻结（保持小窗前台、关闭电池优化）";
-    feedEl.appendChild(empty);
-  }
+  lastId = Number(payload.latest_id || 0);
+  const empty = document.createElement("div");
+  empty.className = "empty";
+  empty.textContent =
+    "看板已连接，这里只显示打开之后的新浇水记录。进游戏浇一次水，新记录会实时出现；"
+    + "如果浇过水仍没有，检查抓包 App 是否被系统冻结（保持小窗前台、关闭电池优化）";
+  feedEl.appendChild(empty);
   return true;
 }
 
 async function refreshSummary() {
   try {
     const response = await fetch(
-      `/api/v1/mysekai/watch/feed?qq=${encodeURIComponent(QQ)}&t=${encodeURIComponent(TOKEN)}&after=${lastId}`
+      `/api/v1/mysekai/watch/feed?qq=${encodeURIComponent(QQ)}&t=${encodeURIComponent(TOKEN)}&after=${lastId}&history=0`
     );
     if (!response.ok) return;
     const payload = await response.json();

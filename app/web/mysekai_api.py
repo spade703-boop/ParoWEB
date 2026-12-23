@@ -1304,8 +1304,13 @@ def _watch_event_payload(event: dict) -> dict:
 
 
 @watch_router.get("/feed")
-async def watch_feed(request: Request, qq: str, t: str, after: int = 0):
-    """轮询兜底：返回 after 之后的浇水检查事件。"""
+async def watch_feed(
+    request: Request, qq: str, t: str, after: int = 0, history: int = 1
+):
+    """轮询兜底：返回 after 之后的浇水检查事件。
+
+    ``history=0`` 给刚打开的看板用：只回最新事件 id，不回放以前的记录。
+    """
     if not _watch_token_ok(request, qq, t):
         return error_response(403, "forbidden", "链接无效，请重新获取")
     repository = _mysekai(request).repository
@@ -1316,7 +1321,12 @@ async def watch_feed(request: Request, qq: str, t: str, after: int = 0):
         )
     # 每次拉取都刷新在线心跳：页面开着时才把播报留在看板。
     await repository.touch_mysekai_watch_presence(qq)
-    events = await repository.list_mysekai_watch_events(qq, after_id=after)
+    latest_id = await repository.latest_mysekai_watch_event_id(qq)
+    events = (
+        await repository.list_mysekai_watch_events(qq, after_id=after)
+        if history
+        else []
+    )
     enabled_at = await repository.mysekai_water_watch_enabled_at(qq)
     roles = []
     for index, row in enumerate(await repository.list_mysekai_bindings(qq), 1):
@@ -1333,6 +1343,7 @@ async def watch_feed(request: Request, qq: str, t: str, after: int = 0):
     return {
         "ok": True,
         "events": [_watch_event_payload(event) for event in events],
+        "latest_id": latest_id,
         "qq": qq,
         "token": t,
         "enabled": enabled,

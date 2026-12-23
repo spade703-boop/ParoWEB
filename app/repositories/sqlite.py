@@ -3076,6 +3076,16 @@ class SQLiteRepository:
             "created_at": row["created_at"],
         }
 
+    async def latest_mysekai_watch_event_id(self, qq: str) -> int:
+        """This QQ's newest watch-event id (0 when it has no events yet)."""
+        async with self.connect() as connection:
+            async with connection.execute(
+                "SELECT COALESCE(MAX(id), 0) FROM mysekai_watch_events WHERE qq = ?",
+                (qq,),
+            ) as cursor:
+                row = await cursor.fetchone()
+        return int(row[0] or 0) if row else 0
+
     async def list_mysekai_watch_events(
         self, qq: str, *, after_id: int = 0, limit: int = 50
     ) -> list[dict]:

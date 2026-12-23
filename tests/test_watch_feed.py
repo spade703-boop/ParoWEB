@@ -110,6 +110,35 @@ async def test_feed_after_id_skips_history(tmp_path) -> None:
     assert [event["id"] for event in events] == [second]
 
 
+async def test_feed_history_flag_skips_old_events_and_reports_latest_id(tmp_path) -> None:
+    """打开看板时不回放历史：history=0 只回最新 id，之后的新事件照常推。"""
+    async with _app(tmp_path) as (client, repository):
+        qq, token = await _link(client)
+        await repository.add_mysekai_watch_event(
+            qq=QQ, game_user_id=GAME_ID, round_key="old1", kind="empty", rounds=1
+        )
+        newest = await repository.add_mysekai_watch_event(
+            qq=QQ, game_user_id=GAME_ID, round_key="old2", kind="empty", rounds=2
+        )
+
+        initial = await client.get(
+            f"/api/v1/mysekai/watch/feed?qq={qq}&t={token}&after=0&history=0"
+        )
+        fresh = await repository.add_mysekai_watch_event(
+            qq=QQ, game_user_id=GAME_ID, round_key="new", kind="empty", rounds=3
+        )
+        latest = initial.json()["latest_id"]
+        after_open = await client.get(
+            f"/api/v1/mysekai/watch/feed?qq={qq}&t={token}&after={latest}"
+        )
+
+    assert initial.status_code == 200
+    assert initial.json()["events"] == []
+    assert latest == newest
+    assert [event["id"] for event in initial.json().get("events", [])] == []
+    assert [event["id"] for event in after_open.json()["events"]] == [fresh]
+
+
 async def test_watch_page_is_served(tmp_path) -> None:
     async with _app(tmp_path) as (client, _repo):
         response = await client.get("/roomlist/watch")
