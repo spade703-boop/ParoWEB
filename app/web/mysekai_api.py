@@ -1303,6 +1303,31 @@ def _watch_event_payload(event: dict) -> dict:
     }
 
 
+@watch_router.get("/open")
+async def watch_open(request: Request, qq: str, t: str):
+    """看板页面自己重新开启监听：令牌有效即可，规则与群里「浇水看板」一致。
+
+    旧链接常常还留在聊天记录里，点开时监听可能已经被关掉（或那份链接是更早
+    之前拿的）。令牌本身不会过期，所以这里让页面直接重开，不用再回群里发命令。
+    """
+    if not _watch_token_ok(request, qq, t):
+        return error_response(403, "forbidden", "链接无效，请重新获取")
+    service = _mysekai(request)
+    binding = await service.repository.get_mysekai_binding(qq)
+    if binding is None:
+        return error_response(404, "not_bound", "这个 QQ 还没有绑定游戏 ID")
+    try:
+        state = await service.set_water_watch(qq, True)
+    except MysekaiError as exc:
+        return error_response(exc.status, exc.code, str(exc), exc.details)
+    return {
+        "ok": True,
+        "enabled": bool(state.get("enabled")),
+        "changed": bool(state.get("changed")),
+        "birthday": state.get("birthday"),
+    }
+
+
 @watch_router.get("/feed")
 async def watch_feed(
     request: Request, qq: str, t: str, after: int = 0, history: int = 1
@@ -1317,7 +1342,7 @@ async def watch_feed(
     enabled = await repository.is_mysekai_water_watch(qq)
     if not enabled:
         return error_response(
-            410, "watch_closed", "浇水监听已关闭，看板链接已失效"
+            410, "watch_closed", "浇水监听当前未开启，点看板上的按钮重新开启即可"
         )
     # 每次拉取都刷新在线心跳：页面开着时才把播报留在看板。
     await repository.touch_mysekai_watch_presence(qq)
@@ -1361,7 +1386,7 @@ async def watch_stream(
     repository = _mysekai(request).repository
     if not await repository.is_mysekai_water_watch(qq):
         return error_response(
-            410, "watch_closed", "浇水监听已关闭，看板链接已失效"
+            410, "watch_closed", "浇水监听当前未开启，点看板上的按钮重新开启即可"
         )
     await repository.touch_mysekai_watch_presence(qq)
 

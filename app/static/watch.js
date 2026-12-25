@@ -13,10 +13,58 @@ let lastId = 0;
 let source = null;
 let pollTimer = null;
 let summaryTimer = null;
+let closedShown = false;
 
 function setConn(state, text) {
   connEl.className = "conn " + state;
   connEl.textContent = text;
+}
+
+/* 监听没开（旧链接，或后来被关掉了）：链接本身还有效，让页面直接重开。 */
+function showClosed() {
+  if (closedShown) return;
+  closedShown = true;
+  if (source) {
+    source.close();
+    source = null;
+  }
+  stopPolling();
+  statusEl.textContent = "浇水监听未开启";
+  setConn("down", "未连接");
+  feedEl.replaceChildren();
+
+  const box = document.createElement("div");
+  box.className = "empty";
+  const text = document.createElement("div");
+  text.textContent =
+    "这条链接还有效，只是浇水监听现在没开着（可能被关掉了，或这是更早之前的链接）。"
+    + "点下面按钮就能重新开启并接上看板。";
+  box.appendChild(text);
+
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "reopen";
+  button.textContent = "重新开启监听";
+  button.addEventListener("click", reopenWatch);
+  box.appendChild(button);
+  feedEl.appendChild(box);
+}
+
+async function reopenWatch() {
+  try {
+    const response = await fetch(
+      `/api/v1/mysekai/watch/open?qq=${encodeURIComponent(QQ)}&t=${encodeURIComponent(TOKEN)}`
+    );
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      statusEl.textContent =
+        payload?.error?.message || "重新开启失败，请到群里发送「浇水看板」";
+      return;
+    }
+    location.reload();
+  } catch {
+    statusEl.textContent = "网络异常，请稍后再试";
+  }
 }
 
 function pad(value) {
@@ -115,8 +163,12 @@ async function loadInitial() {
   );
   const payload = await response.json().catch(() => ({}));
   if (!response.ok) {
-    statusEl.textContent = payload?.error?.message || "链接无效，请重新获取";
-    setConn("down", "未连接");
+    if (payload?.error?.code === "watch_closed") {
+      showClosed();
+    } else {
+      statusEl.textContent = payload?.error?.message || "链接无效，请重新获取";
+      setConn("down", "未连接");
+    }
     return false;
   }
   statusEl.textContent = payload.enabled
@@ -194,6 +246,10 @@ function startPolling() {
       const response = await fetch(
         `/api/v1/mysekai/watch/feed?qq=${encodeURIComponent(QQ)}&t=${encodeURIComponent(TOKEN)}&after=${lastId}`
       );
+      if (response.status === 410) {
+        showClosed();
+        return;
+      }
       if (!response.ok) return;
       const payload = await response.json();
       for (const event of payload.events || []) {

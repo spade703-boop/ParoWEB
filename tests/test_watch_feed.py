@@ -146,6 +146,54 @@ async def test_watch_page_is_served(tmp_path) -> None:
     assert "烤森浇水看板" in response.text
 
 
+async def test_watch_open_reopens_a_closed_watch_from_the_page(tmp_path, monkeypatch) -> None:
+    """旧链接点开时监听若已关闭，页面能直接重新开启（令牌有效即可）。"""
+    from app.services.mysekai import MysekaiService
+
+    calls = []
+
+    async def open_watch(self, qq, enabled):
+        calls.append((qq, enabled))
+        return {"enabled": True, "changed": True, "birthday": None}
+
+    monkeypatch.setattr(MysekaiService, "set_water_watch", open_watch)
+    async with _app(tmp_path, watch=False) as (client, _repo):
+        token = _token(QQ)
+        response = await client.get(f"/api/v1/mysekai/watch/open?qq={QQ}&t={token}")
+        bad = await client.get(f"/api/v1/mysekai/watch/open?qq={QQ}&t=wrong")
+
+    assert response.status_code == 200
+    assert response.json()["enabled"] is True
+    assert calls == [(QQ, True)]
+    assert bad.status_code == 403
+
+
+async def test_watch_open_rejects_an_unbound_qq(tmp_path) -> None:
+    other = "999999"
+    async with _app(tmp_path, watch=False) as (client, _repo):
+        response = await client.get(
+            f"/api/v1/mysekai/watch/open?qq={other}&t={_token(other)}"
+        )
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "not_bound"
+
+
+async def test_watch_open_reports_a_closed_window(tmp_path, monkeypatch) -> None:
+    from app.services.mysekai import MysekaiError, MysekaiService
+
+    async def open_watch(self, qq, enabled):
+        raise MysekaiError("现在还不能开启烤森监听", code="watch_window_closed", status=409)
+
+    monkeypatch.setattr(MysekaiService, "set_water_watch", open_watch)
+    async with _app(tmp_path, watch=False) as (client, _repo):
+        response = await client.get(
+            f"/api/v1/mysekai/watch/open?qq={QQ}&t={_token(QQ)}"
+        )
+
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "watch_window_closed"
+
+
 def _token(qq: str) -> str:
     """直接算令牌，避免走 watch-link（那会顺手开启监听）。"""
     digest = hmac.new(b"session-secret", f"watch:{qq}".encode(), hashlib.sha256).digest()
