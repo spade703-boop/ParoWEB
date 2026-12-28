@@ -1,0 +1,81 @@
+"""从可信离线回放补建历史分类索引。默认只校验，永不调用投递接口。"""
+
+import argparse
+import hashlib
+import json
+import re
+import sqlite3
+from pathlib import Path
+
+from app.config import Settings
+from app.services.pjsk_intel import INDEX_INSERT, _counts, index_rows
+
+
+def _read(path: Path):
+    report = json.loads(path.read_text(encoding="utf-8"))
+    canonical = json.dumps(report, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    if (
+        path.name != digest + ".report.json"
+        or report.get("schema") != "intel-report-v1"
+        or report.get("source") != "master:sc"
+        or report.get("region") != "sc"
+        or not re.fullmatch(r"\d+(?:\.\d+){2,4}", report.get("data_version") or "")
+        or not all(re.fullmatch("[a-f0-9]{40}", report.get(k) or "") for k in ("from_sha", "to_sha"))
+    ):
+        raise ValueError(f"{path.name} 不是完整的国服回放报告或摘要不匹配")
+    rows = list(index_rows("history:" + digest, report))
+    if not rows or len(set(row[1:3] for row in rows)) != len(rows):
+        raise ValueError(f"{path.name} 内容为空或存在重复条目")
+    return report, rows
+
+
+def reindex(database: Path, directory: Path, *, apply: bool = False) -> list[str]:
+    files = sorted(directory.glob("*.report.json"))
+    if not files:
+        raise ValueError("目录中没有 *.report.json 文件")
+    mode = "rw" if apply else "ro"
+    db = sqlite3.connect(database.resolve().as_uri() + "?mode=" + mode, uri=True)
+    results = []
+    try:
+        db.execute("BEGIN IMMEDIATE" if apply else "BEGIN")
+        for path in files:
+            report, rows = _read(path)
+            version = report["data_version"]
+            matches = db.execute(
+                "SELECT r.report_id, h.revision_id FROM pjsk_intel_reports r "
+                "LEFT JOIN pjsk_intel_query_revisions h ON h.report_id=r.report_id "
+                "WHERE r.source='master:sc' AND json_extract(r.public_json,'$.from_sha')=? "
+                "AND json_extract(r.public_json,'$.to_sha')=? "
+                "AND COALESCE(json_extract(r.public_json,'$.data_version'),'')=''",
+                (report["from_sha"], report["to_sha"]),
+            ).fetchall()
+            if len(matches) != 1:
+                results.append(f"{version} 跳过，未唯一匹配旧报告")
+                continue
+            original, current = matches[0]
+            revision = rows[0][0]
+            if current == revision:
+                results.append(f"{version} 已建立索引")
+                continue
+            if apply:
+                db.executemany(INDEX_INSERT, rows)
+                db.execute(
+                    "INSERT INTO pjsk_intel_query_revisions VALUES(?,?,?,?,?) "
+                    "ON CONFLICT(report_id) DO UPDATE SET revision_id=excluded.revision_id, "
+                    "data_version=excluded.data_version, summary=excluded.summary, counts=excluded.counts",
+                    (original, revision, version, report["summary"], json.dumps(_counts(report))),
+                )
+            results.append(f"{version} {'已索引' if apply else '可索引'} {len(rows)} 项（含修正）")
+        db.commit()
+        return results
+    finally:
+        db.close()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory", type=Path, help="离线回放的 reports 目录")
+    parser.add_argument("--apply", action="store_true", help="写入独立查询索引，保留原始报告与投递记录")
+    args = parser.parse_args()
+    print(*reindex(Settings.from_env().database_path, args.directory, apply=args.apply), sep="\n")

@@ -1,7 +1,7 @@
 """pjsk-intel 内部接口（工作计划 §13）。
 
 Worker → ParoWEB：ingest / run-status / source-state。
-对外查询：latest / history / health / image。
+机器人查询：latest / history / details / health / image。
 全部 Bearer 鉴权、严格请求模型、幂等校验（§18：常量时间比较）。
 """
 
@@ -12,11 +12,12 @@ import hmac
 import json
 import logging
 
-from fastapi import APIRouter, Header, HTTPException, Request
+from fastapi import APIRouter, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.config import Settings
+from app.services.pjsk_intel import PjskIntelStore
 
 logger = logging.getLogger(__name__)
 
@@ -34,7 +35,7 @@ class IngestRequest(BaseModel):
     run_id: str | None = Field(default=None, max_length=64)
     report: dict
     audit: dict | None = None
-    image_png_base64: str = Field(min_length=12, max_length=MAX_IMAGE_BASE64_CHARS)
+    image_png_base64: str | None = Field(default=None, min_length=12, max_length=MAX_IMAGE_BASE64_CHARS)
 
 
 class RunStatusRequest(BaseModel):
@@ -115,7 +116,11 @@ async def run_status(request: Request, payload: RunStatusRequest, authorization:
 
 @internal_router.get("/source-state")
 async def source_state(request: Request, authorization: str | None = Header(default=None)):
-    _authenticate(_settings(request), authorization, _settings(request).pjsk_intel_ingest_token)
+    settings = _settings(request)
+    try:
+        _authenticate(settings, authorization, settings.pjsk_intel_bot_token)
+    except HTTPException:
+        _authenticate(settings, authorization, settings.pjsk_intel_ingest_token)
     return await _store(request).source_state()
 
 
@@ -134,6 +139,21 @@ async def latest(request: Request, authorization: str | None = Header(default=No
 async def history(request: Request, authorization: str | None = Header(default=None), limit: int = 10):
     _authenticate(_settings(request), authorization, _settings(request).pjsk_intel_bot_token)
     return await _store(request).history(limit)
+
+
+@query_router.get("/details")
+async def details(
+    request: Request,
+    category: str = Query(pattern="^(card|gacha|music|pack|event|other|new_card|correction)$"),
+    version: str = Query(default="", pattern=r"^(?:预告|[0-9]+(?:\.[0-9]+){2,4})?$", max_length=32),
+    page: int | None = Query(default=None, ge=1, le=9999),
+    authorization: str | None = Header(default=None),
+):
+    _authenticate(_settings(request), authorization, _settings(request).pjsk_intel_bot_token)
+    payload = await _store(request).details(category, version, page)
+    if payload is None:
+        raise HTTPException(status_code=404, detail="没有符合条件的国服更新")
+    return payload
 
 
 @query_router.get("/health")

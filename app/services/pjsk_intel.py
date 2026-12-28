@@ -13,6 +13,7 @@ import base64
 import hashlib
 import json
 import logging
+import os
 import time
 from pathlib import Path
 
@@ -20,6 +21,7 @@ import aiosqlite
 import httpx
 
 from app.config import Settings
+from .pjsk_intel_render import render_sheets
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +70,18 @@ CREATE TABLE IF NOT EXISTS pjsk_intel_entities (
     payload TEXT NOT NULL,
     PRIMARY KEY (report_id, entity_type, entity_id)
 );
+CREATE TABLE IF NOT EXISTS pjsk_intel_query_revisions (
+    report_id TEXT PRIMARY KEY REFERENCES pjsk_intel_reports(report_id),
+    revision_id TEXT NOT NULL,
+    data_version TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    counts TEXT NOT NULL
+);
+CREATE VIEW IF NOT EXISTS pjsk_intel_query_reports AS
+    SELECT COALESCE(h.revision_id, r.report_id) AS report_id,
+           COALESCE(h.data_version, json_extract(r.public_json, '$.data_version')) AS data_version,
+           r.source, r.created_at, r.rowid AS seq
+    FROM pjsk_intel_reports r LEFT JOIN pjsk_intel_query_revisions h ON h.report_id=r.report_id;
 CREATE TABLE IF NOT EXISTS pjsk_intel_deliveries (
     report_id TEXT NOT NULL,
     target TEXT NOT NULL,
@@ -85,8 +99,37 @@ CREATE TABLE IF NOT EXISTS pjsk_intel_deliveries (
 RETRY_BACKOFF_SECONDS = (60, 300, 900, 3600)
 RETRY_CEILING_SECONDS = 3600
 MAX_ATTEMPTS = 12
+TOPICS = {
+    "card": ("card",),
+    "new_card": ("card",),
+    "gacha": ("gacha",),
+    "music": ("music",),
+    "pack": ("billing_pack",),
+    "event": ("event", "campaign", "login_bonus", "mission", "virtual_live"),
+    "other": ("costume", "mysekai", "shop", "stamp", "honor", "profile_background",
+              "profile", "player_frame", "avatar", "penlight"),
+    "correction": ("correction",),
+}
+PAGE_SIZE = {"card": 1, "new_card": 1, "pack": 2, "event": 2, "gacha": 3, "music": 4, "other": 6, "correction": 12}
 #: ``sending`` 租约超过该秒数视为进程崩溃残留，可被接管（§17.2）。
 LEASE_SECONDS = 300
+
+
+INDEX_INSERT = (
+    "INSERT OR IGNORE INTO pjsk_intel_entities"
+    "(report_id, entity_type, entity_id, change_type, title, starts_at, ends_at, payload)"
+    " VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+)
+
+
+def index_rows(report_id: str, report: dict):
+    for obj in list(report.get("objects") or []) + list(report.get("corrections") or []):
+        yield (
+            report_id, str(obj.get("entity_type") or ""), str(obj.get("entity_id") or ""),
+            str(obj.get("change_type") or ""), str(obj.get("title") or ""),
+            int(obj.get("starts_at") or 0), int(obj.get("ends_at") or 0),
+            json.dumps(obj, ensure_ascii=False, sort_keys=True),
+        )
 
 
 class PjskIntelStore:
@@ -94,6 +137,10 @@ class PjskIntelStore:
         self.settings = settings
         self.database_path = settings.database_path
         self.image_dir = settings.pjsk_intel_image_dir
+        self.art_dir = Path(os.environ.get("PARO_PJSK_INTEL_ART_DIR", "/intel-art"))
+        self.font_dir = Path(os.environ.get("PARO_PJSK_INTEL_FONT_DIR", "/intel-fonts"))
+        # 生产容器内存 512 MB。图鉴全部特训图和排版缓冲区只保留一组。
+        self._render_slots = asyncio.Semaphore(1)
 
     async def initialize(self) -> None:
         Path(self.image_dir).mkdir(parents=True, exist_ok=True)
@@ -110,17 +157,22 @@ class PjskIntelStore:
         report = payload["report"]
         report_id = payload["report_id"]
         async with self._connect() as connection:
+            # worker 可能在入库后丢失 HTTP 回包。重试时生成时间变化，不应再排一条推送。
+            await connection.execute("BEGIN IMMEDIATE")
             cursor = await connection.execute(
-                "SELECT report_id FROM pjsk_intel_reports WHERE report_id = ?",
-                (report_id,),
+                "SELECT report_id FROM pjsk_intel_reports WHERE report_id = ? OR "
+                "(source = 'master:sc' AND ? = 'master:sc' AND json_extract(public_json, '$.from_sha') IS ? "
+                "AND json_extract(public_json, '$.to_sha') = ?)",
+                (report_id, report.get("source"), report.get("from_sha"), report.get("to_sha")),
             )
-            if await cursor.fetchone():
-                return {"ok": True, "duplicate": True, "report_id": report_id}
+            existing = await cursor.fetchone()
+            if existing:
+                return {"ok": True, "duplicate": True, "report_id": existing[0]}
             image_path = None
             image_sha256 = None
             image_bytes = 0
             image_expires_at = 0
-            image = base64.b64decode(payload["image_png_base64"], validate=True)
+            image = base64.b64decode(payload.get("image_png_base64") or "", validate=True)
             if image and not image.startswith(b"\x89PNG\r\n\x1a\n"):
                 raise ValueError("image is not a png")
             if len(image) > 9 * 1024 * 1024:
@@ -156,28 +208,14 @@ class PjskIntelStore:
                     now,
                 ),
             )
-            for obj in list(report.get("objects") or []) + list(report.get("corrections") or []):
+            await connection.executemany(INDEX_INSERT, index_rows(report_id, report))
+            # 资源更新与正式配置经常相隔几分钟。自动预告可查，但不再单独打扰群。
+            if report.get("source") != "preview:sc" or payload.get("run_id") == "manual-preview":
                 await connection.execute(
-                    "INSERT OR IGNORE INTO pjsk_intel_entities"
-                    "(report_id, entity_type, entity_id, change_type, title,"
-                    " starts_at, ends_at, payload)"
-                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        report_id,
-                        str(obj.get("entity_type") or ""),
-                        str(obj.get("entity_id") or ""),
-                        str(obj.get("change_type") or ""),
-                        str(obj.get("title") or ""),
-                        int(obj.get("starts_at") or 0),
-                        int(obj.get("ends_at") or 0),
-                        json.dumps(obj, ensure_ascii=False, sort_keys=True),
-                    ),
+                    "INSERT INTO pjsk_intel_deliveries"
+                    "(report_id, target, status, updated_at) VALUES (?, ?, 'pending', ?)",
+                    (report_id, self.settings.pjsk_intel_target_group, now),
                 )
-            await connection.execute(
-                "INSERT INTO pjsk_intel_deliveries"
-                "(report_id, target, status, updated_at) VALUES (?, ?, 'pending', ?)",
-                (report_id, self.settings.pjsk_intel_target_group, now),
-            )
             await connection.execute(
                 "INSERT INTO pjsk_intel_sources(source, published_sha, last_success_at)"
                 " VALUES (?, ?, ?)"
@@ -233,22 +271,131 @@ class PjskIntelStore:
     async def latest_report(self) -> dict | None:
         async with self._connect() as connection:
             cursor = await connection.execute(
-                "SELECT r.*, d.status AS delivery_status, d.message_id"
+                "SELECT r.*, d.status AS delivery_status, d.message_id, h.summary, h.counts"
                 " FROM pjsk_intel_reports r"
+                " LEFT JOIN pjsk_intel_query_revisions h ON h.report_id = r.report_id"
                 " LEFT JOIN pjsk_intel_deliveries d ON d.report_id = r.report_id"
-                " ORDER BY r.created_at DESC LIMIT 1"
+                " WHERE r.source = 'master:sc'"
+                " ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1"
             )
             row = await cursor.fetchone()
             return _report_row(row)
 
+    async def details(self, category: str, version: str, page: int | None = None) -> dict | None:
+        """先固定当期报告，再筛分类。无页码取全部，显式页码取详情。"""
+        kinds = TOPICS[category]
+        match = "e.entity_type IN (" + ",".join("?" for _ in kinds) + ")"
+        if category == "new_card":
+            match += " AND e.change_type = 'added' AND e.entity_id NOT LIKE 'preview:%'"
+        source = "preview:sc" if version == "预告" else "master:sc"
+        selected = "" if source == "preview:sc" else version
+        size = PAGE_SIZE[category]
+        async with self._connect() as connection:
+            row = await (await connection.execute(
+                "SELECT r.report_id,r.created_at,r.data_version "
+                "FROM pjsk_intel_query_reports r WHERE r.source=? "
+                "AND (?='' OR r.data_version=?) "
+                "ORDER BY r.created_at DESC, r.seq DESC LIMIT 1",
+                (source, selected, selected),
+            )).fetchone()
+            if not row:
+                return None
+            clause = f" FROM pjsk_intel_entities e WHERE e.report_id=? AND {match}"
+            params = (row[0], *kinds)
+            total = (await (await connection.execute("SELECT COUNT(*)" + clause, params)).fetchone())[0]
+            query = "SELECT e.payload" + clause + " ORDER BY e.rowid"
+            if page is not None:
+                query += " LIMIT ? OFFSET ?"
+                params = (*params, size, (page - 1) * size)
+            rows = await (await connection.execute(query, params)).fetchall()
+            previous = None
+            if not total and source == "master:sc" and not selected:
+                previous = await (await connection.execute(
+                    "SELECT r.data_version FROM pjsk_intel_query_reports r "
+                    "WHERE r.source='master:sc' AND r.data_version IS NOT NULL "
+                    f"AND EXISTS (SELECT 1 FROM pjsk_intel_entities e WHERE e.report_id=r.report_id AND {match}) "
+                    "ORDER BY r.created_at DESC,r.seq DESC LIMIT 1", kinds,
+                )).fetchone()
+        items = [json.loads(entry[0]) for entry in rows]
+        payload = {
+            "version": row[2] or "", "created_at": row[1], "source": source,
+            "page": page, "page_size": size, "pages": (total + size - 1) // size, "total": total,
+            "items": items, "previous_version": previous[0] if previous else None,
+        }
+        if items:
+            async with self._render_slots:
+                await asyncio.to_thread(self._render_details, category, payload)
+        return payload
+
+    def _render_details(self, category, payload):
+        items = payload["items"]
+        # 超大批次（如数百条日期修正）用合并转发的文字清单，不截断数据。
+        if len(items) > 150:
+            return
+        try:
+            self._attach_art(items)
+            sheets = render_sheets(category, payload, self.font_dir)
+            if sheets and sum(map(len, sheets)) <= 10 * 1024 * 1024:
+                encoded = [base64.b64encode(sheet).decode("ascii") for sheet in sheets]
+                if payload["page"] and len(encoded) == 1:
+                    payload["page_image"] = encoded[0]
+                else:
+                    payload["sheets"] = encoded
+        except Exception:
+            logger.exception("国服更新排版失败，改用文字")
+        finally:
+            # 不把原始配图和渲染结果一起发给 Bot，也不在失败时塞进几十张散图。
+            for item in items:
+                if payload["page"] is None or payload.get("sheets") or payload.get("page_image"):
+                    item.pop("images", None)
+                item.pop("art_kinds", None)
+                item.pop("pick_images", None)
+
+    def _attach_art(self, items: list[dict]) -> None:
+        cache = {}
+        def read(kind, name):
+            key = hashlib.sha256(f"{kind}:{name}".encode()).hexdigest()
+            if key not in cache:
+                path = self.art_dir / f"{key}.jpg"
+                cache[key] = None
+                try:
+                    if 0 < path.stat().st_size <= 1024 * 1024:
+                        cache[key] = base64.b64encode(path.read_bytes()).decode("ascii")
+                except OSError:
+                    pass
+            return cache[key]
+
+        for obj in items:
+            art, kinds = [], []
+            for asset in obj.get("assets") or []:
+                kind, name = asset.get("kind"), asset.get("name")
+                if kind == "card" and obj["entity_type"] == "gacha":
+                    obj.setdefault("pick_images", []).append(read(kind, name) if name else None)
+                    continue
+                if not name or kind not in ("card", "card_trained", "music_jacket", "gacha_banner",
+                                            "billing_product", "event_banner", "login_bonus_banner"):
+                    continue
+                if kind.startswith("card") and obj["entity_type"] != "card":
+                    continue
+                data = read(kind, name)
+                if data:
+                    art.append(data)
+                    kinds.append(kind)
+                if len(art) == 2:
+                    break
+            obj["images"] = art
+            obj["art_kinds"] = kinds
+
     async def history(self, limit: int = 10) -> list[dict]:
         async with self._connect() as connection:
             cursor = await connection.execute(
-                "SELECT r.report_id, r.title, r.summary, r.counts, r.created_at,"
+                "SELECT r.report_id, r.title, COALESCE(h.summary,r.summary), COALESCE(h.counts,r.counts), r.created_at,"
                 " d.status AS delivery_status, d.message_id"
                 " FROM pjsk_intel_reports r"
+                " LEFT JOIN pjsk_intel_query_revisions h ON h.report_id = r.report_id"
                 " LEFT JOIN pjsk_intel_deliveries d ON d.report_id = r.report_id"
-                " ORDER BY r.created_at DESC LIMIT ?",
+                " WHERE r.source IN ('master:sc','preview:sc')"
+                " ORDER BY r.created_at DESC, r.rowid DESC LIMIT ?",
                 (max(1, min(50, limit)),),
             )
             rows = await cursor.fetchall()
@@ -282,15 +429,15 @@ class PjskIntelStore:
             (reports,) = await cursor.fetchone()
         return {"ok": True, "queue": queue, "reports": reports}
 
-    async def report_image(self, report_id: str) -> Path | None:
+    async def report_image(self, report_id: str, *, for_push: bool = False) -> Path | None:
         async with self._connect() as connection:
             cursor = await connection.execute(
-                "SELECT image_path, image_expires_at FROM pjsk_intel_reports"
+                "SELECT image_path, image_expires_at, source FROM pjsk_intel_reports"
                 " WHERE report_id = ?",
                 (report_id,),
             )
             row = await cursor.fetchone()
-        if not row or not row[0]:
+        if not row or not row[0] or (for_push and row[2] == "master:sc"):
             return None
         path = Path(row[0])
         if row[1] and int(row[1]) < time.time():
@@ -303,11 +450,13 @@ class PjskIntelStore:
         now = int(time.time())
         async with self._connect() as connection:
             connection.row_factory = aiosqlite.Row
+            await connection.execute("BEGIN IMMEDIATE")
             cursor = await connection.execute(
-                "SELECT d.report_id, d.target FROM pjsk_intel_deliveries d"
+                "SELECT d.report_id, d.target, r.summary FROM pjsk_intel_deliveries d"
+                " JOIN pjsk_intel_reports r ON r.report_id = d.report_id"
                 " WHERE (d.status IN ('pending', 'retry') AND d.next_retry_at <= ?)"
                 " OR (d.status = 'sending' AND d.lease_until < ?)"
-                " ORDER BY d.updated_at LIMIT 1",
+                " ORDER BY d.updated_at, d.rowid LIMIT 1",
                 (now, now),
             )
             row = await cursor.fetchone()
@@ -319,15 +468,7 @@ class PjskIntelStore:
                 (now + LEASE_SECONDS, now, row["report_id"], row["target"]),
             )
             await connection.commit()
-        async with self._connect() as connection:
-            cursor = await connection.execute(
-                "SELECT summary, image_path, image_expires_at FROM pjsk_intel_reports"
-                " WHERE report_id = ?",
-                (row["report_id"],),
-            )
-            report = await cursor.fetchone()
-        summary = report[0] if report else ""
-        return row["report_id"], row["target"], summary
+        return row["report_id"], row["target"], row["summary"]
 
     async def finish_delivery(self, report_id: str, target: str, message_id: str) -> None:
         async with self._connect() as connection:
@@ -417,10 +558,11 @@ def _counts(report: dict) -> dict:
 async def pump_deliveries(store: PjskIntelStore, settings: Settings) -> None:
     """发布队列泵（§12.5、§14.1）：租约领取 → 推 AkitoBot → 记录回执。
 
-    进程崩溃后过期租约被新一轮接管；图片过期后只发文字摘要。
+    正式通知只发文字。手动回放和自检可带图。进程崩溃后接管过期租约。
     """
     last_expire = 0.0
     while True:
+        claim = None
         try:
             claim = await store.claim_delivery()
             if claim is None:
@@ -430,7 +572,7 @@ async def pump_deliveries(store: PjskIntelStore, settings: Settings) -> None:
                 await asyncio.sleep(15)
                 continue
             report_id, target, summary = claim
-            image_path = await store.report_image(report_id)
+            image_path = await store.report_image(report_id, for_push=True)
             payload: dict = {"report_id": report_id, "summary": summary, "image_png_base64": None}
             if image_path is not None:
                 data = Path(image_path).read_bytes()
@@ -443,16 +585,28 @@ async def pump_deliveries(store: PjskIntelStore, settings: Settings) -> None:
                     headers={"Authorization": "Bearer %s" % settings.pjsk_intel_push_token},
                 )
             body = response.json()
-            if response.status_code == 200 and body.get("ok"):
-                await store.finish_delivery(report_id, target, str(body.get("message_id") or ""))
+            if not isinstance(body, dict):
+                raise ValueError("机器人回执格式错误")
+            receipt = body.get("message_id")
+            if response.status_code == 200 and body.get("ok") and receipt is not None and str(receipt).strip():
+                await store.finish_delivery(report_id, target, str(receipt))
+                logger.info("pjsk-intel 投递完成 report=%s message_id=%s", report_id[:12], receipt)
             elif response.status_code == 409:
                 await asyncio.sleep(5)  # Bot 侧同报告仍在发送中，稍后再试。
             else:
-                await store.retry_delivery(
-                    report_id, target, "bot %d: %s" % (response.status_code, body.get("detail"))
-                )
+                detail = body.get("detail") or "缺少有效消息回执"
+                await store.retry_delivery(report_id, target, f"bot {response.status_code}: {detail}")
         except asyncio.CancelledError:
             raise
+        except (httpx.HTTPError, ValueError, OSError) as error:
+            logger.warning("pjsk-intel 投递异常 %s %s", claim[0][:12] if claim else "-", type(error).__name__)
+            if claim:
+                try:
+                    await store.retry_delivery(claim[0], claim[1], "bot " + type(error).__name__)
+                except Exception:
+                    logger.exception("pjsk-intel 记录重试失败，交由租约超时恢复")
+            else:
+                await asyncio.sleep(15)
         except Exception as error:  # noqa: BLE001 - 泵必须永不退出
             logger.exception("pjsk-intel 投递泵异常：%s", error)
             await asyncio.sleep(30)
@@ -467,8 +621,8 @@ def _report_row(row) -> dict | None:
     return {
         "report_id": row[0],
         "title": row[3],
-        "summary": row[4],
-        "counts": json.loads(row[5] or "{}"),
+        "summary": (row[14] if len(row) > 14 else None) or row[4],
+        "counts": json.loads((row[15] if len(row) > 15 else None) or row[5] or "{}"),
         "public": json.loads(row[6] or "{}"),
         "image_sha256": row[8],
         "image_bytes": row[9],

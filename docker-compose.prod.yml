@@ -30,6 +30,8 @@ services:
       - ./data:/data
       - ./content:/app/content:ro
       - ${PARO_BOT_DATA_DIR:-/akito_bot/data}:/bot-data:ro
+      - /data/pjsk-intel/asset-cache/details:/intel-art:ro
+      - ${PARO_MYSEKAI_PIPELINE_DIR:-../mysekai-re-pipeline}/service/fonts:/intel-fonts:ro
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=64m
@@ -69,13 +71,14 @@ services:
       PJSK_INTEL_ROOT: /app/data
       PJSK_INTEL_PARO_BASE: http://paro-web:8000
       PJSK_INTEL_INGEST_TOKEN: ${PARO_PJSK_INTEL_INGEST_TOKEN}
+      PJSK_INTEL_GITHUB_TOKEN: ${PJSK_INTEL_GITHUB_TOKEN:-}
       # 影子模式开关：没显式传就默认 0（正式推送）。首次上线建议 .env 里设 1。
       PJSK_INTEL_SHADOW: ${PJSK_INTEL_SHADOW:-0}
       MYSEKAI_GITHUB_MIRRORS: ${MYSEKAI_GITHUB_MIRRORS:-}
     volumes:
       - /data/pjsk-intel:/app/data
     healthcheck:
-      test: ["CMD", "python", "-m", "intel.healthcheck"]
+      test: ["CMD", "python", "-m", "intel.pipeline.healthcheck"]
       interval: 60s
       timeout: 10s
       retries: 3

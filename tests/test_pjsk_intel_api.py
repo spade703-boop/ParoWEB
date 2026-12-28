@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import sqlite3
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -95,6 +96,82 @@ def _ingest_body(report: dict, image: bytes | None = TINY_PNG) -> dict:
     }
 
 
+async def test_topics_without_png_and_duplicate_retry(tmp_path, monkeypatch):
+    monkeypatch.setenv("PARO_PJSK_INTEL_FONT_DIR", str(tmp_path / "no-fonts"))
+    url = "/internal/v1/pjsk-intel"
+    bot = {"Authorization": "Bearer " + BOT_TOKEN}
+    worker = {"Authorization": "Bearer " + INGEST_TOKEN}
+    async with _app(tmp_path) as client:
+        async def submit(report):
+            body = _ingest_body(report)
+            body["image_png_base64"] = None
+            response = await client.post(url + "/ingest", json=body, headers=worker)
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        r = dict(_report(), data_version="6.4.1.12")
+        r["objects"] = [dict(r["objects"][0], entity_id=f"music:{i}") for i in range(5)]
+        first = await submit(r)
+        retry = await submit(dict(r, generated_at=r["generated_at"] + 1))
+        assert retry["duplicate"] and retry["report_id"] == first["report_id"]
+        newer = dict(_report(to_sha="c"*40), data_version="6.4.1.16")
+        newer["objects"] = [
+            dict(r["objects"][0], entity_type="card", entity_id=key, change_type=change)
+            for key, change in (("card:1", "featured"), ("preview:card:b", "added"), ("card:3", "added"))
+        ]
+        await submit(newer)
+        await submit(_report(source="preview:sc", to_sha="asset:29"))
+        await submit(_report(source="master:sc-replay", to_sha="e"*40))
+        assert (await client.get(url + "/source-state", headers=bot)).status_code == 200
+        assert (await client.get(url + "/latest", headers=bot)).json()["has_image"] is False
+        topic = url + "/details?category="
+        assert (await client.get(topic+"music")).status_code == 403
+        current = (await client.get(topic+"music", headers=bot)).json()
+        assert current["items"] == [] and current["version"] == "6.4.1.16"
+        assert current["previous_version"] == "6.4.1.12"
+        preview = (await client.get(topic+"music&version=预告", headers=bot)).json()
+        assert preview["total"] == 1 and preview["source"] == "preview:sc"
+        all_music = (await client.get(topic+"music&version=6.4.1.12", headers=bot)).json()
+        assert all_music["page"] is None and len(all_music["items"]) == 5
+        page = (await client.get(topic+"music&version=6.4.1.12&page=2", headers=bot)).json()
+        assert (page["version"], page["total"], page["pages"]) == ("6.4.1.12", 5, 2)
+        assert page["items"][0]["entity_id"] == "music:4" and "page_image" not in page
+        cards = (await client.get(topic+"card&version=6.4.1.16", headers=bot)).json()
+        assert cards["total"] == len(cards["items"]) == 3
+        assert (await client.get(topic+"card&page=2", headers=bot)).json()["items"][0]["entity_id"] == "preview:card:b"
+        new = (await client.get(topic+"new_card", headers=bot)).json()
+        assert new["total"] == 1 and new["items"][0]["entity_id"] == "card:3"
+        assert (await client.get(topic+"music&version=6.4.1.17", headers=bot)).status_code == 404
+        assert (await client.get(topic+"music&page=0", headers=bot)).status_code == 422
+        assert (await client.get(topic+"music&page=3", headers=bot)).json()["items"] == []
+
+
+async def test_whole_category_multi_image_and_fallback(tmp_path, monkeypatch):
+    from app.services import pjsk_intel
+
+    def render(category, data, fonts):
+        assert category == "card"
+        assert len(data["items"]) == data["total"] == 32
+        return [b"left", b"right"]
+
+    monkeypatch.setattr(pjsk_intel, "render_sheets", render)
+    async with _app(tmp_path) as client:
+        r = dict(_report(), data_version="6.4.1.16")
+        r["objects"] = [dict(r["objects"][0], entity_type="card", entity_id=f"card:{i}") for i in range(32)]
+        body = dict(_ingest_body(r), image_png_base64=None)
+        url = "/internal/v1/pjsk-intel"
+        resp = await client.post(url+"/ingest", json=body, headers={"Authorization": "Bearer "+INGEST_TOKEN})
+        assert resp.status_code == 200
+        query = url+"/details?category=card"
+        headers = {"Authorization": "Bearer "+BOT_TOKEN}
+        data = (await client.get(query, headers=headers)).json()
+        assert [base64.b64decode(b) for b in data["sheets"]] == [b"left", b"right"]
+        assert all("images" not in item for item in data["items"])
+        monkeypatch.setattr(pjsk_intel, "render_sheets", lambda *args: 1 / 0)
+        fallback = (await client.get(query, headers=headers)).json()
+        assert "sheets" not in fallback and fallback["items"] == data["items"]
+
+
 async def test_ingest_then_duplicate(tmp_path) -> None:
     async with _app(tmp_path) as client:
         headers = {"Authorization": "Bearer %s" % INGEST_TOKEN}
@@ -117,6 +194,61 @@ async def test_ingest_then_duplicate(tmp_path) -> None:
         payload = latest.json()
         assert payload["has_image"] is True
         assert payload["counts"]["music"] == 1
+
+
+async def test_auto_preview_is_quiet_and_master_image_is_query_only(tmp_path):
+    from app.services.pjsk_intel import PjskIntelStore
+
+    store = PjskIntelStore(_intel_settings(tmp_path))
+    await store.initialize()
+    master = _ingest_body(_report())
+    await store.ingest(master)
+    preview = _ingest_body(_report(source="preview:sc", to_sha="asset:123"))
+    await store.ingest(dict(preview, run_id="preview"))
+    assert (await store.details("music", "预告"))["total"] == 1
+    assert (await store.latest_report())["report_id"] == master["report_id"]
+    assert (await store.history())[0]["delivery_status"] is None
+    assert (await store.report_image(master["report_id"])).is_file()
+    assert await store.report_image(master["report_id"], for_push=True) is None
+    assert (await store.claim_delivery())[0] == master["report_id"]
+    assert await store.claim_delivery() is None
+    manual = _ingest_body(_report(source="preview:sc", to_sha="manual:124"))
+    await store.ingest(dict(manual, run_id="manual-preview"))
+    assert (await store.claim_delivery())[0] == manual["report_id"]
+    assert (await store.report_image(manual["report_id"], for_push=True)).is_file()
+
+
+async def test_reindex_keeps_delivery_and_original_report(tmp_path):
+    from app.reindex_pjsk_intel import reindex
+    from app.services.pjsk_intel import PjskIntelStore
+
+    store = PjskIntelStore(_intel_settings(tmp_path))
+    await store.initialize()
+    original = _report()
+    body = _ingest_body(original)
+    await store.ingest(body)
+    await store.finish_delivery(body["report_id"], "default", "receipt-1")
+    def snapshot():
+        with sqlite3.connect(store.database_path) as db:
+            return [db.execute(f"SELECT * FROM pjsk_intel_{name}").fetchall()
+                    for name in ("reports", "deliveries", "sources", "runs")]
+
+    before = snapshot()
+    current = dict(original, data_version="6.4.1.16", summary="新版摘要")
+    current["objects"] = [dict(original["objects"][0], entity_type="card", entity_id="card:3")]
+    path = tmp_path/(_rid(current)+".report.json")
+    path.write_text(json.dumps(current), encoding="utf-8")
+    assert "可索引" in reindex(store.database_path, tmp_path)[0]
+    assert not await store.details("card", "6.4.1.16")
+    assert "已索引" in reindex(store.database_path, tmp_path, apply=True)[0]
+    assert "已建立索引" in reindex(store.database_path, tmp_path, apply=True)[0]
+    assert (await store.details("card", "6.4.1.16"))["total"] == 1
+    assert (await store.latest_report())["summary"] == "新版摘要"
+    assert (await store.history())[0]["counts"]["card"] == 1
+    assert snapshot() == before
+    path.write_text(json.dumps(original), encoding="utf8")
+    with pytest.raises(ValueError):
+        reindex(store.database_path, tmp_path, apply=True)
 
 
 async def test_ingest_rejects_bad_token_and_bad_report_id(tmp_path) -> None:
