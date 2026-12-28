@@ -303,7 +303,11 @@ class PjskIntelStore:
             clause = f" FROM pjsk_intel_entities e WHERE e.report_id=? AND {match}"
             params = (row[0], *kinds)
             total = (await (await connection.execute("SELECT COUNT(*)" + clause, params)).fetchone())[0]
-            query = "SELECT e.payload" + clause + " ORDER BY e.rowid"
+            # 整期先按开放时间排序，再切页。未公布时间的条目排末尾，同一时刻保留报告顺序。
+            query = (
+                "SELECT e.payload" + clause
+                + " ORDER BY CASE WHEN e.starts_at > 0 THEN e.starts_at END NULLS LAST, e.rowid"
+            )
             if page is not None:
                 query += " LIMIT ? OFFSET ?"
                 params = (*params, size, (page - 1) * size)

@@ -146,6 +146,43 @@ async def test_topics_without_png_and_duplicate_retry(tmp_path, monkeypatch):
         assert (await client.get(topic+"music&page=3", headers=bot)).json()["items"] == []
 
 
+@pytest.mark.parametrize(
+    ("category", "kinds"),
+    [
+        ("card", ("card",)),
+        ("new_card", ("card",)),
+        ("music", ("music",)),
+        ("gacha", ("gacha",)),
+        ("event", ("mission", "login_bonus", "event")),
+        ("pack", ("billing_pack",)),
+        ("other", ("shop", "honor")),
+        ("correction", ("correction",)),
+    ],
+)
+async def test_opening_order_before_pagination(tmp_path, monkeypatch, category, kinds):
+    from app.services.pjsk_intel import PjskIntelStore
+
+    monkeypatch.setenv("PARO_PJSK_INTEL_FONT_DIR", str(tmp_path / "no-fonts"))
+    store = PjskIntelStore(_intel_settings(tmp_path))
+    await store.initialize()
+    report = dict(_report(), data_version="6.4.1.16")
+    template = report["objects"].pop()
+    target = report["corrections"] if category == "correction" else report["objects"]
+    # 无时间、并列时间、跨页和不同活动类型混排。ID 顺序故意与报告顺序相反。
+    for i, timestamp in enumerate((0, 3000, 1000, 3000, 2000, -1, 1000)):
+        kind = kinds[i % len(kinds)]
+        target.append(dict(template, entity_type=kind, entity_id=f"{kind}:{9-i}", starts_at=timestamp))
+    await store.ingest(_ingest_body(report, image=None))
+    expected = [target[i]["entity_id"] for i in (2, 6, 4, 1, 3, 0, 5)]
+    overview = await store.details(category, "")
+    assert [item["entity_id"] for item in overview["items"]] == expected
+    paged = []
+    for number in range(1, overview["pages"] + 1):
+        page = await store.details(category, "6.4.1.16", number)
+        paged.extend(item["entity_id"] for item in page["items"])
+    assert paged == expected
+
+
 async def test_whole_category_multi_image_and_fallback(tmp_path, monkeypatch):
     from app.services import pjsk_intel
 
