@@ -183,6 +183,39 @@ async def test_opening_order_before_pagination(tmp_path, monkeypatch, category, 
     assert paged == expected
 
 
+def test_music_overview_uses_compact_rows_and_continuous_numbers(tmp_path, monkeypatch):
+    from app.services import pjsk_intel_render as render
+
+    class Font:
+        def getlength(self, text):
+            return len(text) * 20
+
+    (tmp_path / "NotoSansSC-Regular.otf").touch()
+    monkeypatch.setattr(render, "_font", lambda *args: Font())
+    batches = []
+
+    def sheet(category, payload, fonts, rows, width, sheet, count):
+        assert render.HEADER + render.FOOTER + sum(h + render.GAP for _, h in rows) - render.GAP <= width * 1.6
+        labels = [[v[3][0] for v in group[0].parts if v[0] == "text"] for group, _ in rows]
+        assert all("APPEND" in row and "28" in row and "2027-01-01 15:00" in row for row in labels)
+        batches.append([row[0] for row in labels])
+        return b"ok"
+
+    monkeypatch.setattr(render, "_sheet", sheet)
+    song = dict(title="曲名", images=["sample"], details=[
+        "开放时间：2027-01-01 15:00（北京时间）", "作曲：作曲者", "演唱版本：原唱",
+        "EASY 7  NORMAL 12  HARD 18  EXPERT 24  MASTER 29  APPEND 28",
+    ])
+    for n in (9, 19):
+        batches.clear()
+        songs = [song] * n
+        if n > 9:
+            songs[10] = dict(song, title="长标题" * 20, images=[])
+        render.render_sheets("music", dict(page=None, items=songs, page_size=4), tmp_path)
+        assert (len(batches) == 1) == (n == 9)
+        assert [number for batch in batches for number in batch] == [f"{i:02d}" for i in range(1, n + 1)]
+
+
 async def test_whole_category_multi_image_and_fallback(tmp_path, monkeypatch):
     from app.services import pjsk_intel
 

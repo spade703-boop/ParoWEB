@@ -201,15 +201,58 @@ def _card(p, item, number, grid):
     p.h = y + 19
 
 
-def _levels(p, y, line):
+def _levels(p, y, line, *, left=None):
     levels = re.findall(r"([A-Z]+) (\d+)", line)
-    step = (p.w - 50) // len(levels)
+    compact = left is not None
+    left = left if compact else 30
+    step = (p.w - left - (12 if compact else 20)) // len(levels)
+    h, gap, pad = (43, 8, 9) if compact else (58, 13, 12)
     for i, (name, lv) in enumerate(levels):
-        x = 30 + i * step
-        p.box(x, y, step - 10, 58, "#171C26", 13)
-        p.label(x + 13, y + 28, name, 23, LEVELS[name], True)
-        p.label(x + step - 25, y + 27, lv, 31, INK, True, "rm")
-    return y + 61
+        x = left + i * step
+        p.box(x, y, step - gap, h, "#171C26", 10)
+        p.label(x + pad, y + h // 2, name, 21 if compact else 23, LEVELS[name], True)
+        p.label(x + step - gap - pad, y + h // 2, lv, 27 if compact else 31, INK, True, "rm")
+    return y + h + 3
+
+
+_LEVEL_LINE = re.compile(r"(?:(?:EASY|NORMAL|HARD|EXPERT|MASTER|APPEND) \d+\s*)+")
+
+
+def _music_overview(p, item, number):
+    """封面与三行文字并排。长标题或额外说明自然增高，不截断条目。"""
+    images = item.get("images") or []
+    left = 20
+    if images:
+        p.art(images[0], 16, 14, 128, 128, 13)
+        left = 162
+    width = p.w - left - 20
+    lines = [s.replace("（北京时间）", "") for s in item.get("details") or [] if s]
+    date = next((s for s in lines if re.fullmatch(r"开放时间：\d{4}-\d\d-\d\d \d\d:\d\d", s)), None)
+    title = item["title"]
+    if item.get("change_type") == "updated":
+        title = "更新 · " + title
+    number = f"{number:02d}"
+    p.label(left, 34, number, 28, WARM, True)
+    indent = math.ceil(_font(p.fonts, 28, True).getlength(number)) + 15
+    title_width = width - indent
+    if date:
+        value = date.removeprefix("开放时间：")
+        p.label(p.w - 20, 34, value, 27, COOL, True, "rm")
+        title_width -= math.ceil(_font(p.fonts, 27, True).getlength(value)) + 20
+    y = p.lines(left + indent, 12, title, title_width, 35, INK, True, leading=9)
+    meta = [s for s in lines if s.startswith(("作曲：", "演唱版本："))]
+    if meta:
+        y = p.lines(left, y, "   ·   ".join(meta), width, 26, SUB, leading=9)
+    for line in lines:
+        if line == date or line in meta:
+            continue
+        if _LEVEL_LINE.fullmatch(line):
+            y = _levels(p, y + 6, line, left=left)
+        else:
+            y = p.lines(left, y, line, width, 27, SUB, leading=8)
+    if not lines and item.get("summary"):
+        y = p.lines(left, y, item["summary"], width, 27, SUB, leading=8)
+    p.h = max(y + 13, 156 if images else 0)
 
 
 def _pickups(p, y, line, pictures):
@@ -315,7 +358,7 @@ def _entry(p, item, n):
         y = _mission(p, y, lines)
         lines = []
     for line in lines:
-        if re.fullmatch(r"(?:(?:EASY|NORMAL|HARD|EXPERT|MASTER|APPEND) \d+\s*)+", line):
+        if _LEVEL_LINE.fullmatch(line):
             y = _levels(p, y, line)
         elif line.startswith("精选："):
             y = _pickups(p, y, line, item.get("pick_images", []))
@@ -398,13 +441,16 @@ def _sheet(category, payload, fonts, rows, width, sheet, count):
 
 
 def render_sheets(category, payload, fonts):
-    """所有条目保持报告顺序。单条也排不下时由上层统一返回完整文字。"""
+    """保持查询顺序。单条也排不下时由上层统一返回完整文字。"""
     items = payload["items"]
     if not items or not (fonts / "NotoSansSC-Regular.otf").is_file():
         return []
     grid = category in ("card", "new_card") and not payload["page"]
     cols = min(4, len(items)) if grid else 1
     width = 1520 if cols == 4 else 1250
+    music_list = category == "music" and not payload["page"]
+    # 限制歌曲总览的长宽比。即使一首歌有很长的标题，也要允许它独立成图。
+    sheet_limit = width * 8 // 5 if music_list else MAX_HEIGHT
     if grid and cols == 1:
         grid = False
     card_width = (width - 2 * PAD - GAP * (cols - 1)) // cols
@@ -416,13 +462,15 @@ def render_sheets(category, payload, fonts):
             panel = Panel(fonts, card_width)
             if category in ("card", "new_card"):
                 _card(panel, obj, i, grid)
+            elif music_list:
+                _music_overview(panel, obj, i)
             else:
                 _entry(panel, obj, i)
             panels.append(panel)
         h = max(p.h for p in panels)
         if h + HEADER + FOOTER > MAX_HEIGHT:
             return []
-        if height + h > MAX_HEIGHT:
+        if rows and height + h > sheet_limit:
             groups.append(rows)
             rows, height = [], HEADER + FOOTER
         rows.append((panels, h))
@@ -436,7 +484,7 @@ def render_sheets(category, payload, fonts):
         right_h = sum(h + GAP for _, h in right)
         while len(left) > 1 and left_h > right_h + left[-1][1] + GAP:
             moved = left[-1][1] + GAP
-            if right_h + moved + HEADER + FOOTER - GAP > MAX_HEIGHT:
+            if right_h + moved + HEADER + FOOTER - GAP > sheet_limit:
                 break
             right.insert(0, left.pop())
             left_h -= moved
