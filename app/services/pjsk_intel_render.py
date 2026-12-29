@@ -255,6 +255,53 @@ def _music_overview(p, item, number):
     p.h = max(y + 13, 156 if images else 0)
 
 
+def _gacha_price(p, y, label, prices):
+    """标签紧跟对应的价格，同一行可以同时有付费折扣和普通抽取。"""
+    p.label(30, y + 22, label, 28, WARM, True)
+    left = max(110, 50 + math.ceil(_font(p.fonts, 28, True).getlength(label)))
+    x = left
+    for option in prices.split(" / "):
+        match = re.fullmatch(r"(.+水晶)（(仅限付费|仅限免费|免费、付费均可)）", option)
+        text, badge = match.groups() if match else (option, "")
+        paid = badge == "仅限付费"
+        amount = math.ceil(_font(p.fonts, 30, paid).getlength(text))
+        width = math.ceil(_font(p.fonts, 24, True).getlength(badge)) + 26 if badge else 0
+        length = amount + (width + 15 if badge else 0)
+        if x > left and x + 49 + length > p.w - 30:
+            x, y = left, y + 49
+        if x > left:
+            p.label(x + 24, y + 22, "/", 27, DIM, False, "mm")
+            x += 49
+        if length > p.w - left - 30:
+            y = p.lines(left, y, option, p.w - left - 30, 30, SUB) - 43
+            x = p.w
+            continue
+        p.label(x, y + 22, text, 30, WARM if paid else SUB, paid)
+        if badge:
+            p.box(x + amount + 15, y + 3, width, 38, "#50352D" if paid else "#2B3D55", 10)
+            p.label(x + amount + 15 + width // 2, y + 22, badge, 24, WARM if paid else COOL, True, "mm")
+        x += length
+    return y + 49
+
+
+def _selection(p, y, lines):
+    # 两列分别放活动和首发招募。两侧独立换行，下一行从较高一侧下方开始。
+    left, right = 150, p.w // 2 + 50
+    p.label(left, y + 15, "活动", 24, DIM, True)
+    p.label(right, y + 15, "卡池", 24, DIM, True)
+    y += 39
+    for line in lines:
+        tag, _, value = line.partition("：")
+        event, _, pool = value.partition("  /  ")
+        p.box(30, y + 2, 93, 42, "#303D54", 11)
+        p.label(76, y + 22, tag, 26, COOL, True, "mm")
+        y = max(
+            p.lines(left, y, event, right - left - 26, 31, INK, True),
+            p.lines(right, y, pool, p.w - right - 30, 31, INK, True),
+        ) + 10
+    return y
+
+
 def _pickups(p, y, line, pictures):
     labels = line.removeprefix("精选：").split("、")
     if len(labels) != len(pictures) or not any(pictures) or len(labels) > 4:
@@ -320,7 +367,11 @@ def _entry(p, item, n):
     title = item["title"]
     if item.get("change_type") == "updated" and kind != "correction":
         title = "更新 · " + title
-    y = p.lines(x, y, title, width - 85, 40, INK, True) + 8
+    size = 40
+    if kind == "gacha":
+        while size > 31 and _font(p.fonts, size, True).getlength(title) > width - 85:
+            size -= 1
+    y = p.lines(x, y, title, width - 85, size, INK, True) + 8
     dates = [s for s in lines if " ～ " in s or s.startswith(("开放时间：", "上架：", "截止：", "限时开放"))]
     if kind == "billing_pack":
         costs = [s for s in lines if s.startswith(("¥", "价格：", "配置价：", "兑换：", "限购", "售价："))]
@@ -333,6 +384,11 @@ def _entry(p, item, n):
     lines = [s for s in lines if s not in dates]
     for line in dates:
         y = p.lines(x, y, line, width, 30, COOL, True)
+    if kind == "gacha":
+        for line in lines[:]:
+            if line.startswith("自选："):
+                y = p.lines(x, y, line[3:], width, 31, WARM, True)
+                lines.remove(line)
     if kind == "music":
         for line in lines[:]:
             if line.startswith(("作曲：", "演唱版本：")):
@@ -357,11 +413,22 @@ def _entry(p, item, n):
     if kind == "mission" and any(s.startswith("奖励：") for s in lines):
         y = _mission(p, y, lines)
         lines = []
+    if kind == "gacha":
+        ends = [s for s in lines if s.startswith(("起始：", "截至："))]
+        if ends:
+            y = _selection(p, y, ends)
+            lines = [s for s in lines if s not in ends]
     for line in lines:
         if _LEVEL_LINE.fullmatch(line):
             y = _levels(p, y, line)
         elif line.startswith("精选："):
             y = _pickups(p, y, line, item.get("pick_images", []))
+        elif kind == "gacha" and line.startswith("范围："):
+            y = p.lines(30, y, line[3:], p.w - 60, 28, SUB) + 8
+        elif kind == "gacha" and line.startswith(("不含：", "未入选：")):
+            y = p.lines(30, y, line, p.w - 60, 28, WARM) + 8
+        elif kind == "gacha" and (cost := re.match(r"^(单抽|十连|\d+ 连)：(.+)$", line)):
+            y = _gacha_price(p, y, cost[1], cost[2])
         elif line.startswith(("单抽：", "十连：", "附赠：", "奖励：")):
             p.label(30, y + 21, line[:2], 28, WARM, True)
             y = p.lines(110, y, line[3:], p.w - 140, 30, SUB) + 3

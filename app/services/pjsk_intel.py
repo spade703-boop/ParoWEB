@@ -14,6 +14,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import time
 from pathlib import Path
 
@@ -120,6 +121,25 @@ INDEX_INSERT = (
     "(report_id, entity_type, entity_id, change_type, title, starts_at, ends_at, payload)"
     " VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
 )
+
+
+def _price_only(line: str) -> str:
+    """把旧版费用行转成带水晶用途的简版。只处理抽取价格，不修改原报告。"""
+    if not re.match(r"^(单抽|十连|\d+ 连)：", line):
+        return line
+    label, prices = line.split("：", 1)
+    options = []
+    for price in prices.split(" / "):
+        condition = re.search(r"（(?:Colorful Pass|每天 1 次|限 \d+ 次|含 4 星保底)(?:，[^（）]*)?）$", price)
+        prefix = ""
+        if condition:
+            prefix = "通行证专享 " if "Colorful Pass" in condition[0] else ""
+            price = price[:condition.start()]
+        if old := re.fullmatch(r"(\d+)\s*(有偿|无偿|免费)?水晶", price):
+            usage = {None: "免费、付费均可", "有偿": "仅限付费"}.get(old[2], "仅限免费")
+            price = f"{old[1]} 水晶（{usage}）"
+        options.append(prefix + price)
+    return label + "：" + " / ".join(dict.fromkeys(options))
 
 
 def index_rows(report_id: str, report: dict):
@@ -321,6 +341,9 @@ class PjskIntelStore:
                     "ORDER BY r.created_at DESC,r.seq DESC LIMIT 1", kinds,
                 )).fetchone()
         items = [json.loads(entry[0]) for entry in rows]
+        if category == "gacha":
+            for item in items:
+                item["details"] = [_price_only(s) for s in item.get("details") or []]
         payload = {
             "version": row[2] or "", "created_at": row[1], "source": source,
             "page": page, "page_size": size, "pages": (total + size - 1) // size, "total": total,

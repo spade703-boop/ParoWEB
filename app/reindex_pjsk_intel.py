@@ -30,10 +30,14 @@ def _read(path: Path):
     return report, rows
 
 
-def reindex(database: Path, directory: Path, *, apply: bool = False) -> list[str]:
+def reindex(
+    database: Path, directory: Path, *, apply: bool = False, refresh_version: str | None = None
+) -> list[str]:
     files = sorted(directory.glob("*.report.json"))
     if not files:
         raise ValueError("目录中没有 *.report.json 文件")
+    if refresh_version is not None and len(files) != 1:
+        raise ValueError("刷新已发布版本时目录中只能有一份回放报告")
     mode = "rw" if apply else "ro"
     db = sqlite3.connect(database.resolve().as_uri() + "?mode=" + mode, uri=True)
     results = []
@@ -42,13 +46,15 @@ def reindex(database: Path, directory: Path, *, apply: bool = False) -> list[str
         for path in files:
             report, rows = _read(path)
             version = report["data_version"]
+            if refresh_version is not None and refresh_version != version:
+                raise ValueError("指定版本与回放报告不符")
             matches = db.execute(
                 "SELECT r.report_id, h.revision_id FROM pjsk_intel_reports r "
                 "LEFT JOIN pjsk_intel_query_revisions h ON h.report_id=r.report_id "
                 "WHERE r.source='master:sc' AND json_extract(r.public_json,'$.from_sha')=? "
                 "AND json_extract(r.public_json,'$.to_sha')=? "
-                "AND COALESCE(json_extract(r.public_json,'$.data_version'),'')=''",
-                (report["from_sha"], report["to_sha"]),
+                "AND COALESCE(json_extract(r.public_json,'$.data_version'),'')=?",
+                (report["from_sha"], report["to_sha"], refresh_version or ""),
             ).fetchall()
             if len(matches) != 1:
                 results.append(f"{version} 跳过，未唯一匹配旧报告")
@@ -58,6 +64,13 @@ def reindex(database: Path, directory: Path, *, apply: bool = False) -> list[str
             if current == revision:
                 results.append(f"{version} 已建立索引")
                 continue
+            if refresh_version:
+                existing = db.execute(
+                    "SELECT entity_type, entity_id FROM pjsk_intel_entities WHERE report_id=?",
+                    (current or original,),
+                ).fetchall()
+                if set(existing) - {row[1:3] for row in rows}:
+                    raise ValueError(f"{version} 回放缺少已有条目，已停止刷新")
             if apply:
                 db.executemany(INDEX_INSERT, rows)
                 db.execute(
@@ -77,5 +90,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path, help="离线回放的 reports 目录")
     parser.add_argument("--apply", action="store_true", help="写入独立查询索引，保留原始报告与投递记录")
+    parser.add_argument("--refresh-version", help="仅刷新同版本、同起止提交的一份已发布报告的查询索引")
     args = parser.parse_args()
-    print(*reindex(Settings.from_env().database_path, args.directory, apply=args.apply), sep="\n")
+    print(*reindex(Settings.from_env().database_path, args.directory,
+                   apply=args.apply, refresh_version=args.refresh_version), sep="\n")

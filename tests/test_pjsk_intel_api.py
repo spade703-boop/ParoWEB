@@ -321,6 +321,79 @@ async def test_reindex_keeps_delivery_and_original_report(tmp_path):
         reindex(store.database_path, tmp_path, apply=True)
 
 
+async def test_refresh_exact_gacha_version_preserves_delivery_and_members(tmp_path, monkeypatch):
+    from app.reindex_pjsk_intel import reindex
+    from app.services.pjsk_intel import PjskIntelStore
+
+    store = PjskIntelStore(_intel_settings(tmp_path))
+    await store.initialize()
+    version = "1.2.3"
+    original = dict(_report(), data_version=version)
+    pool = dict(original["objects"][0], entity_type="gacha", entity_id="gacha:1", title="自选招募",
+                details=["精选：样例", "十连：3000有偿水晶（限 1 次，含 4 星保底）",
+                         "单抽：免费（Colorful Pass，每天 1 次） / 300水晶"])
+    original["objects"].append(pool)
+    body = _ingest_body(original, image=None)
+    await store.ingest(body)
+    await store.finish_delivery(body["report_id"], "default", "receipt")
+    old = await store.details("gacha", version)
+    assert old["items"][0]["details"] == [
+        "精选：样例", "十连：3000 水晶（仅限付费）", "单抽：通行证专享 免费 / 300 水晶（免费、付费均可）"
+    ]
+    lines = ["自选：常驻 ★4  ·  300 张中选 10 张", "起始：初期  /  白昼招募", "截至：末期  /  夜晚招募",
+             "范围：含首尾", "不含：例外  /  例外招募", "十连：3000 水晶（仅限付费）",
+             "单抽：100 水晶（仅限付费） / 1 招募券 / 300 水晶（免费、付费均可）"]
+    updated = dict(pool, details=lines)
+
+    def write(report):
+        path = tmp_path / (_rid(report) + ".report.json")
+        path.write_text(json.dumps(report), encoding="utf8")
+        return path
+
+    def refresh(version=version, apply=True):
+        return reindex(store.database_path, tmp_path, refresh_version=version, apply=apply)[0]
+
+    partial = write(dict(original, objects=[updated]))
+    with pytest.raises(ValueError, match="缺少已有条目"):
+        refresh()
+    partial.unlink()
+    other = write(dict(original, from_sha="c" * 40))
+    assert "跳过" in refresh()
+    other.unlink()
+    write(dict(original, objects=[original["objects"][0], updated]))
+    assert "跳过" in reindex(store.database_path, tmp_path, apply=True)[0]
+    with pytest.raises(ValueError, match="版本"):
+        refresh("1.2.4")
+    assert "可索引" in refresh(apply=False)
+    assert await store.details("gacha", version) == old
+    assert "已索引" in refresh()
+    assert "已建立索引" in refresh()
+    assert (await store.details("gacha", version))["items"][0]["details"] == lines
+    assert (await store.details("music", version))["total"] == 1
+    with sqlite3.connect(store.database_path) as db:
+        assert db.execute("SELECT status,message_id FROM pjsk_intel_deliveries").fetchall() == [
+            ("delivered", "receipt")
+        ]
+        assert json.loads(db.execute("SELECT public_json FROM pjsk_intel_reports").fetchone()[0]) == original
+
+    from app.services import pjsk_intel_render as render
+
+    class Font:
+        def getlength(self, text):
+            return len(text) * 20
+
+    monkeypatch.setattr(render, "_font", lambda *args: Font())
+    panel = render.Panel(tmp_path, 1154)
+    render._entry(panel, updated, 1)
+    labels = {data[0]: (x, y, data[2]) for kind, x, y, data in panel.parts if kind == "text"}
+    assert labels["初期"][1] == labels["白昼招募"][1] < labels["末期"][1]
+    assert labels["末期"][0] < labels["夜晚招募"][0]
+    assert labels["仅限付费"][2] == labels["3000 水晶"][2] == render.WARM
+    assert labels["免费、付费均可"][2] == render.COOL
+    assert labels["1 招募券"][0] < labels["300 水晶"][0] < labels["免费、付费均可"][0]
+    assert "不含：例外  /  例外招募" in labels and "样例" not in labels
+
+
 async def test_ingest_rejects_bad_token_and_bad_report_id(tmp_path) -> None:
     async with _app(tmp_path) as client:
         body = _ingest_body(_report())
