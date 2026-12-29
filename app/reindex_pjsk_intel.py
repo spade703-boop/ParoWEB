@@ -31,8 +31,11 @@ def _read(path: Path):
 
 
 def reindex(
-    database: Path, directory: Path, *, apply: bool = False, refresh_version: str | None = None
+    database: Path, directory: Path, *, apply: bool = False, refresh_version: str | None = None,
+    require_latest_delivered: bool = False,
 ) -> list[str]:
+    if require_latest_delivered and not refresh_version:
+        raise ValueError("校验最新回执需要指定单期版本")
     files = sorted(directory.glob("*.report.json"))
     if not files:
         raise ValueError("目录中没有 *.report.json 文件")
@@ -57,9 +60,25 @@ def reindex(
                 (report["from_sha"], report["to_sha"], refresh_version or ""),
             ).fetchall()
             if len(matches) != 1:
+                if require_latest_delivered:
+                    raise ValueError("未唯一匹配已发布的正式报告，未写入索引")
                 results.append(f"{version} 跳过，未唯一匹配旧报告")
                 continue
             original, current = matches[0]
+            if require_latest_delivered:
+                latest = db.execute(
+                    "SELECT report_id FROM pjsk_intel_reports WHERE source='master:sc' "
+                    "ORDER BY created_at DESC,rowid DESC LIMIT 1"
+                ).fetchone()
+                delivery_sql = "SELECT * FROM pjsk_intel_deliveries WHERE report_id=? ORDER BY target"
+                deliveries = db.execute(delivery_sql, (original,)).fetchall()
+                done = db.execute(
+                    "SELECT count(*) FROM pjsk_intel_deliveries WHERE report_id=? "
+                    "AND status='delivered' AND coalesce(message_id,'')<>''", (original,)
+                ).fetchone()[0]
+                if latest != (original,) or not deliveries or done != len(deliveries):
+                    raise ValueError("目标不是最新正式报告或缺少已投递回执，未写入索引")
+                results.append(f"{version} 已核对最新报告及群投递回执")
             revision = rows[0][0]
             if current == revision:
                 results.append(f"{version} 已建立索引")
@@ -79,6 +98,8 @@ def reindex(
                     "data_version=excluded.data_version, summary=excluded.summary, counts=excluded.counts",
                     (original, revision, version, report["summary"], json.dumps(_counts(report))),
                 )
+            if require_latest_delivered and db.execute(delivery_sql, (original,)).fetchall() != deliveries:
+                raise RuntimeError("投递记录变化，回滚本次刷新")
             results.append(f"{version} {'已索引' if apply else '可索引'} {len(rows)} 项（含修正）")
         db.commit()
         return results
@@ -91,6 +112,8 @@ if __name__ == "__main__":
     parser.add_argument("directory", type=Path, help="离线回放的 reports 目录")
     parser.add_argument("--apply", action="store_true", help="写入独立查询索引，保留原始报告与投递记录")
     parser.add_argument("--refresh-version", help="仅刷新同版本、同起止提交的一份已发布报告的查询索引")
+    parser.add_argument("--require-latest-delivered", action="store_true", help="仅刷新已收到群消息回执的最新一期")
     args = parser.parse_args()
     print(*reindex(Settings.from_env().database_path, args.directory,
-                   apply=args.apply, refresh_version=args.refresh_version), sep="\n")
+                   apply=args.apply, refresh_version=args.refresh_version,
+                   require_latest_delivered=args.require_latest_delivered), sep="\n")

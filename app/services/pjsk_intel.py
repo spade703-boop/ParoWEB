@@ -83,6 +83,10 @@ CREATE VIEW IF NOT EXISTS pjsk_intel_query_reports AS
            COALESCE(h.data_version, json_extract(r.public_json, '$.data_version')) AS data_version,
            r.source, r.created_at, r.rowid AS seq
     FROM pjsk_intel_reports r LEFT JOIN pjsk_intel_query_revisions h ON h.report_id=r.report_id;
+CREATE TABLE IF NOT EXISTS pjsk_intel_art_receipts (
+    batch_id TEXT PRIMARY KEY,
+    report_id TEXT NOT NULL REFERENCES pjsk_intel_reports(report_id)
+);
 CREATE TABLE IF NOT EXISTS pjsk_intel_deliveries (
     report_id TEXT NOT NULL,
     target TEXT NOT NULL,
@@ -142,6 +146,35 @@ def _price_only(line: str) -> str:
     return label + "：" + " / ".join(dict.fromkeys(options))
 
 
+def _pack_prices(items: list[dict], art_dir: Path) -> None:
+    """只改查询副本，同时处理旧报告和文字回退。仅采用同一期、仍有效的商城标价。"""
+    try:
+        prices = json.loads((art_dir / "shop-prices.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        prices = {}
+    now = time.time()
+    for item in items:
+        icons = item.get("detail_icons") or []
+        lines = []
+        for i, line in enumerate(item.get("details") or []):
+            if line.startswith(("配置价：", "商城价", "¥", "￥", "价格：", "售价：¥", "售价：￥")):
+                continue
+            lines.append((line, icons[i] if i < len(icons) else None))
+        offer = prices.get(item["entity_id"]) if isinstance(prices, dict) else None
+        if (
+            isinstance(offer, dict)
+            and offer.get("product_id")
+            and offer.get("starts_at") == (item.get("starts_at") or 0)
+            and offer.get("ends_at") == (item.get("ends_at") or 0)
+            and isinstance(offer.get("expires_at"), (float, int))
+            and offer["expires_at"] > now
+            and re.fullmatch(r"商城价 ¥\d+(?:\.\d{2})?", str(offer.get("price")))
+        ):
+            lines.insert(0, (offer["price"], None))
+        item["details"] = [text for text, _ in lines]
+        item["detail_icons"] = [icon for _, icon in lines]
+
+
 def index_rows(report_id: str, report: dict):
     for obj in list(report.get("objects") or []) + list(report.get("corrections") or []):
         yield (
@@ -172,6 +205,81 @@ class PjskIntelStore:
         return aiosqlite.connect(self.database_path)
 
     # -- 入库（§13.1）----------------------------------------------------------
+    async def _append_art(self, connection, batch_id, report):
+        """增量只写最新有效查询索引。历史原文、投递状态和 Master 游标不动。"""
+        seen = await (await connection.execute(
+            "SELECT 1 FROM pjsk_intel_art_receipts WHERE batch_id=?", (batch_id,)
+        )).fetchone()
+        if seen:
+            return {"ok": True, "duplicate": True, "report_id": batch_id}
+        target = await (await connection.execute(
+            "SELECT r.report_id,COALESCE(h.revision_id,r.report_id),"
+            "COALESCE(h.data_version,json_extract(r.public_json,'$.data_version'),''),"
+            "COALESCE(h.summary,r.summary) FROM pjsk_intel_reports r "
+            "LEFT JOIN pjsk_intel_query_revisions h ON h.report_id=r.report_id "
+            "WHERE r.source='master:sc' ORDER BY r.created_at DESC,r.rowid DESC LIMIT 1"
+        )).fetchone()
+        if not target:
+            raise ValueError("尚无可补图的正式报告")
+        parent, revision, version, summary = target
+        if report.get("corrections") or not report.get("objects") or any(
+            obj.get("change_type") != "updated" or not obj.get("assets") for obj in report["objects"]
+        ):
+            raise ValueError("无效的补图批次")
+        # 相同实体已随本期发出时保留原 added/featured 状态，缩略图通过共享缓存实时读取。
+        before = connection.total_changes
+        await connection.executemany(INDEX_INSERT, index_rows(revision, report))
+        if connection.total_changes > before:
+            rows = await (await connection.execute(
+                "SELECT entity_type,change_type,count(*) FROM pjsk_intel_entities "
+                "WHERE report_id=? GROUP BY entity_type,change_type", (revision,)
+            )).fetchall()
+            counts = {}
+            for kind, change, count in rows:
+                counts[kind] = counts.get(kind, 0) + count
+            previews, activity_art = await (await connection.execute(
+                "SELECT sum(entity_type='card' AND change_type='added' AND entity_id LIKE 'preview:%'),"
+                "sum(entity_type IN ('event','campaign','login_bonus','mission','virtual_live') "
+                "AND change_type='updated' AND json_extract(payload,'$.summary')='补图') "
+                "FROM pjsk_intel_entities WHERE report_id=?", (revision,)
+            )).fetchone()
+            entries = []
+            for key, cmd in (("gacha", "看卡池"), ("card", "看卡"), ("music", "看歌"),
+                             ("pack", "看礼包"), ("event", "看活动"), ("other", "看其他"),
+                             ("correction", "看修正")):
+                total = sum(counts.get(k, 0) for k in TOPICS[key])
+                if not total:
+                    continue
+                patches = sum(n for k, change, n in rows if k in TOPICS[key] and change == "updated")
+                if key == "card":
+                    featured = sum(n for k, change, n in rows if k == "card" and change == "featured")
+                    new = total - patches - featured - previews
+                    if new:
+                        entries.append(f"看新卡（{new}）")
+                    info = "、".join(f"{label} {n}" for label, n in (("精选", featured), ("补充", patches), ("预告", previews)) if n)
+                    if info:
+                        entries.append(f"看卡（{info}）")
+                elif patches and key != "correction":
+                    prefix = f"新增 {total - patches}、" if total > patches else ""
+                    label = "补图" if key == "event" and patches == activity_art else "补充"
+                    entries.append(f"{cmd}（{prefix}{label} {patches}）")
+                else:
+                    entries.append(f"{cmd}（{total}）")
+            lines = [f"国服更新 {version}".rstrip()]
+            for entry in entries:
+                if len(lines) > 1 and sum(1 if c.isascii() else 2 for c in lines[-1]+"　"+entry) <= 38:
+                    lines[-1] += "　" + entry
+                else:
+                    lines.append(entry)
+            summary = "\n".join(lines)
+            await connection.execute(
+                "INSERT INTO pjsk_intel_query_revisions(report_id,revision_id,data_version,summary,counts) "
+                "VALUES (?,?,?,?,?) ON CONFLICT(report_id) DO UPDATE SET summary=excluded.summary,counts=excluded.counts",
+                (parent, revision, version, summary, json.dumps(counts, ensure_ascii=False)))
+        await connection.execute("INSERT INTO pjsk_intel_art_receipts VALUES (?,?)", (batch_id, parent))
+        await connection.commit()
+        return {"ok": True, "duplicate": False, "report_id": batch_id}
+
     async def ingest(self, payload: dict) -> dict:
         """幂等入库；已存在的 report_id 直接返回 duplicate。"""
         report = payload["report"]
@@ -179,6 +287,8 @@ class PjskIntelStore:
         async with self._connect() as connection:
             # worker 可能在入库后丢失 HTTP 回包。重试时生成时间变化，不应再排一条推送。
             await connection.execute("BEGIN IMMEDIATE")
+            if report.get("source") == "supplement:sc":
+                return await self._append_art(connection, report_id, report)
             cursor = await connection.execute(
                 "SELECT report_id FROM pjsk_intel_reports WHERE report_id = ? OR "
                 "(source = 'master:sc' AND ? = 'master:sc' AND json_extract(public_json, '$.from_sha') IS ? "
@@ -344,6 +454,8 @@ class PjskIntelStore:
         if category == "gacha":
             for item in items:
                 item["details"] = [_price_only(s) for s in item.get("details") or []]
+        if category == "pack" and items:
+            await asyncio.to_thread(_pack_prices, items, self.art_dir)
         payload = {
             "version": row[2] or "", "created_at": row[1], "source": source,
             "page": page, "page_size": size, "pages": (total + size - 1) // size, "total": total,
@@ -377,6 +489,7 @@ class PjskIntelStore:
                     item.pop("images", None)
                 item.pop("art_kinds", None)
                 item.pop("pick_images", None)
+                item.pop("decorations", None)
 
     def _attach_art(self, items: list[dict]) -> None:
         cache = {}
@@ -396,6 +509,15 @@ class PjskIntelStore:
             art, kinds = [], []
             for asset in obj.get("assets") or []:
                 kind, name = asset.get("kind"), asset.get("name")
+                if kind == "profile_collection" and name:
+                    picture = read(kind, name)
+                    if picture:
+                        if obj["entity_type"] == "profile":
+                            art.append(picture)
+                            kinds.append(kind)
+                        else:
+                            obj.setdefault("decorations", []).append(picture)
+                    continue
                 if kind == "card" and obj["entity_type"] == "gacha":
                     obj.setdefault("pick_images", []).append(read(kind, name) if name else None)
                     continue
@@ -479,8 +601,9 @@ class PjskIntelStore:
             connection.row_factory = aiosqlite.Row
             await connection.execute("BEGIN IMMEDIATE")
             cursor = await connection.execute(
-                "SELECT d.report_id, d.target, r.summary FROM pjsk_intel_deliveries d"
+                "SELECT d.report_id, d.target, COALESCE(h.summary,r.summary) AS summary FROM pjsk_intel_deliveries d"
                 " JOIN pjsk_intel_reports r ON r.report_id = d.report_id"
+                " LEFT JOIN pjsk_intel_query_revisions h ON h.report_id = r.report_id"
                 " WHERE (d.status IN ('pending', 'retry') AND d.next_retry_at <= ?)"
                 " OR (d.status = 'sending' AND d.lease_until < ?)"
                 " ORDER BY d.updated_at, d.rowid LIMIT 1",

@@ -183,6 +183,91 @@ async def test_opening_order_before_pagination(tmp_path, monkeypatch, category, 
     assert paged == expected
 
 
+def test_compact_sheet_keeps_only_applicable_counts_and_actions():
+    from app.services.pjsk_intel_render import _sheet_footer, _sheet_heading
+
+    item = dict(entity_id="card:1", change_type="featured")
+    data = dict(source="master:sc", version="6.4.1.17", page=None, pages=2, total=2, items=[item, item])
+    assert _sheet_heading("card", data, 1, 1) == ("卡面图鉴", "精选 2", "国服 6.4.1.17   ·   北京时间")
+    assert _sheet_footer("card", data) == ("查看大图   看卡 6.4.1.17 1", "")
+    assert _sheet_footer("gacha", dict(data, pages=1)) == ("", "")
+    assert _sheet_footer("card", dict(data, page=2)) == ("", "")
+    mixed = [item, dict(item, entity_id="preview:card:a", change_type="added")]
+    assert _sheet_heading("card", dict(data, items=mixed), 2, 3)[1:] == (
+        "精选 1  ·  预告 1", "国服 6.4.1.17   ·   北京时间   ·   第 2/3 张"
+    )
+    preview = dict(data, source="preview:sc", page=1)
+    assert _sheet_footer("pack", preview) == ("下一页   看礼包 预告 2", "")
+    assert "待确认" in _sheet_heading("pack", preview, 1, 1)[2]
+
+
+def test_short_dates_preserve_differences():
+    from app.services.pjsk_intel_render import _date_range
+
+    assert _date_range("2027-01-01 00:00 ～ 2027-01-01 23:59") == "2027-01-01 00:00–23:59"
+    assert _date_range("2027-02-23 12:00 ～ 2027-03-04 11:59") == "2027-02-23 12:00 ～ 03-04 11:59"
+    across = "2026-12-31 12:00 ～ 2027-01-01 11:59"
+    assert _date_range(across) == across
+
+
+async def test_only_verified_store_prices_including_historical_text_fallback(tmp_path, monkeypatch):
+    import time
+    from app.services.pjsk_intel import PjskIntelStore
+
+    monkeypatch.setenv("PARO_PJSK_INTEL_ART_DIR", str(tmp_path))
+    monkeypatch.setenv("PARO_PJSK_INTEL_FONT_DIR", str(tmp_path / "no-fonts"))
+    store = PjskIntelStore(_intel_settings(tmp_path))
+    await store.initialize()
+    r = _report()
+    r["objects"] = [
+        dict(r["objects"][0], entity_id=f"billing_item:{i}", entity_type="billing_pack",
+             details=[old, "限购 2 次", "招募券×5"], detail_icons=[None, None, {"kind": "ticket"}])
+        for i, old in enumerate(("配置价：iOS ¥9 / Android ¥10", "¥18", "价格：¥9", "兑换：水晶 ×3000"))
+    ]
+    await store.ingest(_ingest_body(r, image=None))
+    prices = tmp_path / "shop-prices.json"
+    offer = dict(starts_at=0, ends_at=0, product_id="mk.zh.set.0107", price="商城价 ¥68", expires_at=time.time()+60)
+    prices.write_text(json.dumps({"billing_item:0": offer, "billing_item:1": dict(offer, expires_at=1),
+                                  "billing_item:2": dict(offer, starts_at=1)}), encoding="utf8")
+    payload = await store.details("pack", "")
+    assert "sheets" not in payload
+    items = payload["items"]
+    assert items[0]["details"] == ["商城价 ¥68", "限购 2 次", "招募券×5"]
+    assert items[1]["details"] == items[2]["details"] == ["限购 2 次", "招募券×5"]
+    assert items[3]["details"][0] == "兑换：水晶 ×3000"
+    assert items[1]["detail_icons"] == [None, {"kind": "ticket"}]
+    prices.write_text("broken", encoding="utf8")
+    assert (await store.details("pack", "", 1))["items"][0]["details"] == ["限购 2 次", "招募券×5"]
+
+
+def test_compact_rows_keep_distinct_titles_and_details(tmp_path, monkeypatch):
+    from app.services import pjsk_intel_render as render
+
+    class Font:
+        def getlength(self, text):
+            return len(text) * 20
+
+    monkeypatch.setattr(render, "_font", lambda *args: Font())
+    prefix = "生日限定 小豆泽心羽 Happy Birthday！！"
+    labels = [prefix + name for name in ("2026", "2025", "Stamp", "Flower")]
+    panel = render.Panel(tmp_path, 1170)
+    render._pickups(panel, 0, "精选：" + "、".join(labels), ["art"] * 4)
+    assert [args[0] for op, _, _, args in panel.parts if op == "text"] == [
+        prefix, "2026", "2025", "Stamp", "Flower"
+    ]
+    assert sum(op == "art" for op, *_ in panel.parts) == 4
+    panel = render.Panel(tmp_path, 1170)
+    mixed = [labels[0], "生日限定 宵崎奏 Happy Birthday！！2026"]
+    render._pickups(panel, 0, "精选：" + "、".join(mixed), [])
+    assert [args[0] for op, _, _, args in panel.parts if op == "text"] == mixed
+    panel = render.Panel(tmp_path, 1170)
+    fixture = dict(title="圣诞树", entity_type="mysekai", details=["摆件", "圣诞树"])
+    render._other_row(panel, fixture, 17)
+    assert [args[0] for op, _, _, args in panel.parts if op == "text"] == ["17", "摆件", "圣诞树"]
+    assert panel.h < 100
+    assert fixture["details"] == ["摆件", "圣诞树"]
+
+
 def test_music_overview_uses_compact_rows_and_continuous_numbers(tmp_path, monkeypatch):
     from app.services import pjsk_intel_render as render
 
@@ -361,6 +446,13 @@ async def test_refresh_exact_gacha_version_preserves_delivery_and_members(tmp_pa
     assert "跳过" in refresh()
     other.unlink()
     write(dict(original, objects=[original["objects"][0], updated]))
+    guarded = dict(refresh_version=version, require_latest_delivered=True)
+    assert "已核对" in reindex(store.database_path, tmp_path, **guarded)[0]
+    with sqlite3.connect(store.database_path) as db:
+        db.execute("UPDATE pjsk_intel_deliveries SET status='pending'")
+    with pytest.raises(ValueError, match="回执"):
+        reindex(store.database_path, tmp_path, apply=True, **guarded)
+    await store.finish_delivery(body["report_id"], "default", "receipt")
     assert "跳过" in reindex(store.database_path, tmp_path, apply=True)[0]
     with pytest.raises(ValueError, match="版本"):
         refresh("1.2.4")
@@ -386,8 +478,10 @@ async def test_refresh_exact_gacha_version_preserves_delivery_and_members(tmp_pa
     panel = render.Panel(tmp_path, 1154)
     render._entry(panel, updated, 1)
     labels = {data[0]: (x, y, data[2]) for kind, x, y, data in panel.parts if kind == "text"}
-    assert labels["初期"][1] == labels["白昼招募"][1] < labels["末期"][1]
-    assert labels["末期"][0] < labels["夜晚招募"][0]
+    assert labels["起始"][0] == labels["初期"][0] == labels["白昼招募"][0]
+    assert labels["截至"][0] == labels["末期"][0] == labels["夜晚招募"][0]
+    assert labels["初期"][1] == labels["末期"][1] < labels["白昼招募"][1] == labels["夜晚招募"][1]
+    assert labels["活动"][1] == labels["初期"][1] and labels["卡池"][1] == labels["白昼招募"][1]
     assert labels["仅限付费"][2] == labels["3000 水晶"][2] == render.WARM
     assert labels["免费、付费均可"][2] == render.COOL
     assert labels["1 招募券"][0] < labels["300 水晶"][0] < labels["免费、付费均可"][0]
@@ -491,3 +585,33 @@ async def test_history_lists_reports(tmp_path) -> None:
         rows = history.json()
         assert len(rows) == 2
         assert all(row["title"] == "国服 Master 更新" for row in rows)
+
+
+async def test_art_supplement_latest_only_and_idempotent(tmp_path):
+    from app.services.pjsk_intel import PjskIntelStore
+
+    store = PjskIntelStore(_intel_settings(tmp_path))
+    await store.initialize()
+    first = dict(_report(), data_version="6.4.1.12")
+    old = dict(first["objects"][0], entity_type="billing_pack", entity_id="billing_item:273001",
+               title="小寒", assets=[{"kind": "billing_product", "name": "shop_273001"}])
+    first["objects"] = [old]
+    await store.ingest(_ingest_body(first, None))
+    second = dict(_report(to_sha="c"*40), data_version="6.4.1.17")
+    await store.ingest(_ingest_body(second, None))
+    update = _report(source="supplement:sc")
+    update["objects"] = [dict(obj, change_type="updated", summary="补图") for obj in (old, second["objects"][0])]
+    data = _ingest_body(update, None)
+    assert not (await store.ingest(data))["duplicate"]
+    assert (await store.ingest(data))["duplicate"]
+    current = await store.details("pack", "")
+    assert current["version"] == "6.4.1.17" and current["total"] == 1
+    assert current["items"][0]["summary"] == "补图"
+    assert (await store.details("music", ""))["items"][0]["change_type"] == "added"
+    assert (await store.details("pack", "6.4.1.12"))["items"][0]["change_type"] == "added"
+    latest = await store.latest_report()
+    assert latest["public"] == second and latest["counts"]["billing_pack"] == 1
+    assert len(await store.history()) == 2
+    claimed = [await store.claim_delivery() for _ in range(3)]
+    assert claimed[0] and claimed[1] and not claimed[2]
+    assert any("看礼包" in c[2] for c in claimed if c)
