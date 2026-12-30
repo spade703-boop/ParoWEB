@@ -36,6 +36,58 @@ def _verified_wish_fix(report, missing, existing):
     return cards == {(f"card:{cid}", "featured") for cid in (1344, 1132, 883, 605, 390)}
 
 
+def _rank_supplement(item):
+    """仅识别 6.4.1.17 快照中 20 个等级礼包的历史补图，不能按限购次数清理。"""
+    if not (
+        item.get("entity_type") == "billing_pack" and item.get("change_type") == "updated"
+        and item.get("summary") == "补图" and item.get("starts_at") == 1188500979000
+        and item.get("ends_at") == 4097145599000
+    ):
+        return False
+    match = re.fullmatch(r"billing_item:(600[34][0-9])", item.get("entity_id", ""))
+    if not match:
+        return False
+    offset = int(match[1]) - 60030
+    rank = (5, 10, 15, 20, 30, 40, 50, 60, 70, 80)[offset // 2]
+    title = f"{rank}级{'付费' if offset % 2 else '免费'}礼包"
+    texture = 6100 + {4: 2, 6: 2, 11: 9}.get(offset, offset)
+    return item.get("title") == title and any(
+        a.get("kind") == "billing_product" and a.get("name") == f"shop_{texture}"
+        for a in item.get("assets", [])
+    )
+
+
+def _repair_rank_index(db, current, report, rows):
+    # 补图会向已建立的索引追加实体，即使回放摘要相同，现有内容也可能更多。
+    if (report["data_version"] != "6.4.1.17"
+            or report["to_sha"] != "789df2a0dae2208f6b60832a3d74ee6712f03dd5"):
+        return None
+    expected = {row[1:3] for row in rows}
+    items = [json.loads(row[0]) for row in db.execute(
+        "SELECT payload FROM pjsk_intel_entities WHERE report_id=? ORDER BY rowid", (current,)
+    )]
+    keep, removed = [], []
+    for item in items:
+        key = (item["entity_type"], item["entity_id"])
+        if key not in expected and _rank_supplement(item):
+            removed.append(key[1])
+        else:
+            keep.append(item)
+    if not removed:
+        return None
+    if not expected.issubset({(o["entity_type"], o["entity_id"]) for o in keep}):
+        raise ValueError("当前索引缺少回放条目，停止等级礼包修正")
+    from intel.render.overview import indexed_report
+
+    # 复制到新索引，保留原索引、其他后到配图、原报告和群回执。
+    clean = dict(report, objects=[o for o in keep if o["entity_type"] != "correction"],
+                 corrections=[o for o in keep if o["entity_type"] == "correction"],
+                 summary=indexed_report(report["data_version"], 0, keep).summary)
+    digest = hashlib.sha256((current + json.dumps(keep, sort_keys=True)).encode()).hexdigest()
+    revision = rows[0][0] + ":rank-" + digest
+    return clean, list(index_rows(revision, clean)), removed
+
+
 def _read(path: Path):
     report = json.loads(path.read_text(encoding="utf-8"))
     canonical = json.dumps(report, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
@@ -105,10 +157,15 @@ def reindex(
                     raise ValueError("目标不是最新正式报告或缺少已投递回执，未写入索引")
                 results.append(f"{version} 已核对最新报告及群投递回执")
             revision = rows[0][0]
-            if current == revision:
-                results.append(f"{version} 已建立索引")
-                continue
-            if refresh_version:
+            if current == revision or (current and current.startswith(revision + ":rank-")):
+                repair = _repair_rank_index(db, current, report, rows) if require_latest_delivered else None
+                if not repair:
+                    results.append(f"{version} 已建立索引")
+                    continue
+                report, rows, removed = repair
+                revision = rows[0][0]
+                results.append(f"{version} 仅从新索引排除 {len(removed)} 个等级礼包补图：{', '.join(removed)}")
+            elif refresh_version:
                 existing = db.execute(
                     "SELECT entity_type, entity_id, change_type, payload FROM pjsk_intel_entities WHERE report_id=?",
                     (current or original,),

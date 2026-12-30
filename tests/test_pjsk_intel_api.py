@@ -595,6 +595,45 @@ async def test_wish_showcase_refresh_is_guarded_and_quiet(tmp_path, monkeypatch)
         assert (await store.details("card", version, number))["items"][0]["entity_id"] == obj["entity_id"]
 
 
+async def test_guarded_refresh_repairs_appended_rank_art_preserving_other_art(tmp_path):
+    pytest.importorskip("intel.render.overview")
+    from app.reindex_pjsk_intel import reindex
+    from app.services.pjsk_intel import PjskIntelStore
+
+    store = PjskIntelStore(_intel_settings(tmp_path))
+    await store.initialize()
+    report = dict(_report(), data_version="6.4.1.17",
+                  from_sha="7ac5c8a49a3e23b45ac1197b5d2dd1f0661bf9f1",
+                  to_sha="789df2a0dae2208f6b60832a3d74ee6712f03dd5")
+    body = _ingest_body(report, None)
+    await store.ingest(body)
+    await store.finish_delivery(body["report_id"], "default", "receipt")
+    (tmp_path / (_rid(report) + ".report.json")).write_text(json.dumps(report), encoding="utf8")
+
+    def refresh(apply=True):
+        return reindex(store.database_path, tmp_path, apply=apply,
+                       refresh_version="6.4.1.17", require_latest_delivered=True)
+
+    refresh()
+    rank = dict(report["objects"][0], entity_type="billing_pack", change_type="updated", summary="补图",
+                entity_id="billing_item:60034", title="15级免费礼包", starts_at=1188500979000,
+                ends_at=4097145599000, assets=[{"kind": "billing_product", "name": "shop_6102"}])
+    keep = dict(rank, entity_id="billing_item:273001", title="小寒",
+                assets=[{"kind": "billing_product", "name": "shop_273001"}])
+    batch = _ingest_body(dict(report, source="supplement:sc", objects=[rank, keep]), None)
+    await store.ingest(batch)
+    assert "60034" in str(refresh(False))
+    assert (await store.details("pack", ""))["total"] == 2
+    assert "已索引" in refresh()[-1]
+    assert "已建立索引" in refresh()[-1]
+    assert (await store.ingest(batch))["duplicate"]
+    assert [o["title"] for o in (await store.details("pack", ""))["items"]] == ["小寒"]
+    latest = await store.latest_report()
+    assert "看礼包（补图 1）" in latest["summary"]
+    assert latest["message_id"] == "receipt" and latest["public"] == report
+    assert await store.claim_delivery() is None
+
+
 async def test_ingest_rejects_bad_token_and_bad_report_id(tmp_path) -> None:
     async with _app(tmp_path) as client:
         body = _ingest_body(_report())
