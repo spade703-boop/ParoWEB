@@ -31,6 +31,8 @@ services:
       - ./content:/app/content:ro
       - ${PARO_BOT_DATA_DIR:-/akito_bot/data}:/bot-data:ro
       - /data/pjsk-intel/asset-cache/details:/intel-art:ro
+      # 正式投递和总览查询直接复用管线的摘要与浅色模板。
+      - ${PARO_MYSEKAI_PIPELINE_DIR:-../mysekai-re-pipeline}/intel:/app/intel:ro
       - ${PARO_MYSEKAI_PIPELINE_DIR:-../mysekai-re-pipeline}/service/fonts:/intel-fonts:ro
     read_only: true
     tmpfs:

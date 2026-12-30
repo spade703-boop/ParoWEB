@@ -135,6 +135,19 @@ async def latest(request: Request, authorization: str | None = Header(default=No
     return report
 
 
+@query_router.get("/overview")
+async def overview(
+    request: Request,
+    version: str = Query(default="", pattern=r"^(?:[0-9]+(?:\.[0-9]+){2,4})?$", max_length=32),
+    authorization: str | None = Header(default=None),
+):
+    _authenticate(_settings(request), authorization, _settings(request).pjsk_intel_bot_token)
+    payload = await _store(request).overview(version)
+    if payload is None:
+        raise HTTPException(status_code=404, detail="没有符合条件的国服更新")
+    return payload
+
+
 @query_router.get("/history")
 async def history(request: Request, authorization: str | None = Header(default=None), limit: int = 10):
     _authenticate(_settings(request), authorization, _settings(request).pjsk_intel_bot_token)

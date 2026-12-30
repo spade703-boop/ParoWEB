@@ -351,6 +351,44 @@ async def test_ingest_then_duplicate(tmp_path) -> None:
         assert payload["counts"]["music"] == 1
 
 
+async def test_push_and_overview_use_same_index_without_sending_on_query(tmp_path, monkeypatch):
+    from app.services.pjsk_intel import PjskIntelStore
+
+    store = PjskIntelStore(_intel_settings(tmp_path))
+    await store.initialize()
+    first = dict(_report(), data_version="6.4.1.16", summary="第一期")
+    second = dict(_report(to_sha="c"*40), data_version="6.4.1.17", summary="第二期")
+    for report in (first, second):
+        await store.ingest(_ingest_body(report, None))
+    monkeypatch.setattr(store, "_overview_png", lambda version, stamp, rows: version.encode())
+    assert (await store.overview())["version"] == "6.4.1.17"
+    assert await store.overview("1.2.3") is None
+    for report in (first, second):
+        rid, target, summary = await store.claim_delivery()
+        push = await store.push_payload(rid, summary)
+        query = await store.overview(report["data_version"])
+        assert push["summary"] == query["summary"] == report["summary"]
+        assert push["image_png_base64"] == query["image_png_base64"]
+        assert base64.b64decode(push["image_png_base64"]).decode() == report["data_version"]
+        await store.finish_delivery(rid, target, "receipt")
+    assert await store.claim_delivery() is None
+    def broken(*args):
+        raise ValueError("missing fonts")
+    monkeypatch.setattr(store, "_overview_png", broken)
+    assert (await store.push_payload(rid, summary))["image_png_base64"] is None
+    assert (await store.overview())["summary"] == "第二期"
+    assert await store.claim_delivery() is None
+
+
+async def test_overview_auth_and_version(tmp_path):
+    async with _app(tmp_path) as client:
+        url = "/internal/v1/pjsk-intel/overview"
+        bot = {"Authorization": "Bearer " + BOT_TOKEN}
+        assert (await client.get(url)).status_code == 403
+        assert (await client.get(url + "?version=1", headers=bot)).status_code == 422
+        assert (await client.get(url, headers=bot)).status_code == 404
+
+
 async def test_auto_preview_is_quiet_and_master_image_is_query_only(tmp_path):
     from app.services.pjsk_intel import PjskIntelStore
 

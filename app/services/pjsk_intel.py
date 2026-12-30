@@ -231,47 +231,21 @@ class PjskIntelStore:
         await connection.executemany(INDEX_INSERT, index_rows(revision, report))
         if connection.total_changes > before:
             rows = await (await connection.execute(
-                "SELECT entity_type,change_type,count(*) FROM pjsk_intel_entities "
-                "WHERE report_id=? GROUP BY entity_type,change_type", (revision,)
+                "SELECT payload FROM pjsk_intel_entities WHERE report_id=? ORDER BY rowid", (revision,)
             )).fetchall()
+            items = [json.loads(row[0]) for row in rows]
             counts = {}
-            for kind, change, count in rows:
-                counts[kind] = counts.get(kind, 0) + count
-            previews, activity_art = await (await connection.execute(
-                "SELECT sum(entity_type='card' AND change_type='added' AND entity_id LIKE 'preview:%'),"
-                "sum(entity_type IN ('event','campaign','login_bonus','mission','virtual_live') "
-                "AND change_type='updated' AND json_extract(payload,'$.summary')='补图') "
-                "FROM pjsk_intel_entities WHERE report_id=?", (revision,)
-            )).fetchone()
-            entries = []
-            for key, cmd in (("gacha", "看卡池"), ("card", "看卡"), ("music", "看歌"),
-                             ("pack", "看礼包"), ("event", "看活动"), ("other", "看其他"),
-                             ("correction", "看修正")):
-                total = sum(counts.get(k, 0) for k in TOPICS[key])
-                if not total:
-                    continue
-                patches = sum(n for k, change, n in rows if k in TOPICS[key] and change == "updated")
-                if key == "card":
-                    featured = sum(n for k, change, n in rows if k == "card" and change == "featured")
-                    new = total - patches - featured - previews
-                    if new:
-                        entries.append(f"看新卡（{new}）")
-                    info = "、".join(f"{label} {n}" for label, n in (("精选", featured), ("补充", patches), ("预告", previews)) if n)
-                    if info:
-                        entries.append(f"看卡（{info}）")
-                elif patches and key != "correction":
-                    prefix = f"新增 {total - patches}、" if total > patches else ""
-                    label = "补图" if key == "event" and patches == activity_art else "补充"
-                    entries.append(f"{cmd}（{prefix}{label} {patches}）")
-                else:
-                    entries.append(f"{cmd}（{total}）")
-            lines = [f"国服更新 {version}".rstrip()]
-            for entry in entries:
-                if len(lines) > 1 and sum(1 if c.isascii() else 2 for c in lines[-1]+"　"+entry) <= 38:
-                    lines[-1] += "　" + entry
-                else:
-                    lines.append(entry)
-            summary = "\n".join(lines)
+            for item in items:
+                kind = item["entity_type"]
+                counts[kind] = counts.get(kind, 0) + 1
+            try:
+                from intel.render.overview import indexed_report
+            except ImportError:
+                # 独立启动 Web 未挂载管线时，仍允许静默补图，保留可用的查询入口。
+                logger.warning("未挂载 intel，补图摘要降级为分类快捷指令")
+                summary = f"国服更新 {version}\n看卡池　看卡　看歌　看礼包　看活动　看其他　看修正"
+            else:
+                summary = indexed_report(version, 0, items).summary
             await connection.execute(
                 "INSERT INTO pjsk_intel_query_revisions(report_id,revision_id,data_version,summary,counts) "
                 "VALUES (?,?,?,?,?) ON CONFLICT(report_id) DO UPDATE SET summary=excluded.summary,counts=excluded.counts",
@@ -581,6 +555,60 @@ class PjskIntelStore:
             (reports,) = await cursor.fetchone()
         return {"ok": True, "queue": queue, "reports": reports}
 
+    async def overview(self, version: str = "", *, original_id: str = "") -> dict | None:
+        """查询按版本选择，投递绑定原报告 ID。始终读取同一份有效索引中的摘要和条目。"""
+        async with self._connect() as db:
+            await db.execute("BEGIN")
+            row = await (await db.execute(
+                "SELECT q.report_id, q.data_version, json_extract(r.public_json, '$.detected_at'), "
+                "COALESCE(h.summary,r.summary) FROM pjsk_intel_query_reports q "
+                "JOIN pjsk_intel_reports r ON r.rowid=q.seq "
+                "LEFT JOIN pjsk_intel_query_revisions h ON h.report_id=r.report_id "
+                "WHERE q.source='master:sc' AND (?='' OR q.data_version=?) "
+                "AND (?='' OR r.report_id=?) ORDER BY q.created_at DESC,q.seq DESC LIMIT 1",
+                (version, version, original_id, original_id),
+            )).fetchone()
+            if not row:
+                return None
+            rows = await (await db.execute(
+                "SELECT payload FROM pjsk_intel_entities WHERE report_id=? ORDER BY rowid", (row[0],)
+            )).fetchall()
+        result = {"version": row[1] or "", "summary": row[3], "image_png_base64": None}
+        if rows:
+            try:
+                async with self._render_slots:
+                    picture = await asyncio.to_thread(self._overview_png, row[1] or "", row[2] or 0, rows)
+                result["image_png_base64"] = base64.b64encode(picture).decode("ascii")
+            except Exception:
+                logger.exception("国服总览渲染失败，保留文字通知")
+        return result
+
+    def _overview_png(self, version, detected_at, rows):
+        from intel.render.overview import indexed_report, overview_png
+
+        items = [json.loads(row[0]) for row in rows]
+        _pack_prices([item for item in items if item["entity_type"] == "billing_pack"], self.art_dir)
+        for item in items:
+            if item["entity_type"] == "gacha":
+                item["details"] = [_price_only(s) for s in item.get("details", [])]
+        report = indexed_report(version, detected_at, items)
+        return overview_png(report, self.art_dir, self.font_dir)
+
+    async def push_payload(self, report_id, summary):
+        payload = {"report_id": report_id, "summary": summary, "image_png_base64": None}
+        overview = await self.overview(original_id=report_id)
+        if overview is not None:
+            payload["summary"] = overview["summary"]
+            payload["image_png_base64"] = overview["image_png_base64"]
+        else:
+            # 仅手动回放、手动预告、自检沿用上传图片，正式图必须和当前索引一致。
+            path = await self.report_image(report_id, for_push=True)
+            if path is not None:
+                data = await asyncio.to_thread(path.read_bytes)
+                if len(data) <= 9_000_000:
+                    payload["image_png_base64"] = base64.b64encode(data).decode("ascii")
+        return payload
+
     async def report_image(self, report_id: str, *, for_push: bool = False) -> Path | None:
         async with self._connect() as connection:
             cursor = await connection.execute(
@@ -711,7 +739,7 @@ def _counts(report: dict) -> dict:
 async def pump_deliveries(store: PjskIntelStore, settings: Settings) -> None:
     """发布队列泵（§12.5、§14.1）：租约领取 → 推 AkitoBot → 记录回执。
 
-    正式通知只发文字。手动回放和自检可带图。进程崩溃后接管过期租约。
+    正式通知带当前索引的浅色总览，制图失败时仅发文字。进程崩溃后接管过期租约。
     """
     last_expire = 0.0
     while True:
@@ -725,12 +753,7 @@ async def pump_deliveries(store: PjskIntelStore, settings: Settings) -> None:
                 await asyncio.sleep(15)
                 continue
             report_id, target, summary = claim
-            image_path = await store.report_image(report_id, for_push=True)
-            payload: dict = {"report_id": report_id, "summary": summary, "image_png_base64": None}
-            if image_path is not None:
-                data = Path(image_path).read_bytes()
-                if len(data) <= 9 * 1024 * 1024:
-                    payload["image_png_base64"] = base64.b64encode(data).decode("ascii")
+            payload = await store.push_payload(report_id, summary)
             async with httpx.AsyncClient(timeout=60) as client:
                 response = await client.post(
                     settings.pjsk_intel_push_url,
