@@ -488,6 +488,75 @@ async def test_refresh_exact_gacha_version_preserves_delivery_and_members(tmp_pa
     assert "不含：例外  /  例外招募" in labels and "样例" not in labels
 
 
+def test_featured_groups_keep_shared_detail_number():
+    from app.services.pjsk_intel_render import _numbered_rows
+
+    picks = [
+        {"change_type": "featured", "details": ["精选于 A", "精选于 B", "精选于 A"]},
+        {"change_type": "featured", "details": ["精选于 B"]},
+    ]
+    rows = _numbered_rows(picks, 3, 4, group_picks=True)
+    assert [(name, count, [n for n, _ in row]) for name, count, row in rows] == [
+        ("A", 1, [4]), ("B", 2, [4, 5])
+    ]
+
+
+async def test_wish_showcase_refresh_is_guarded_and_quiet(tmp_path, monkeypatch):
+    from app.reindex_pjsk_intel import reindex
+    from app.services.pjsk_intel import PjskIntelStore
+    from app.services.pjsk_intel_render import _numbered_rows
+
+    monkeypatch.setenv("PARO_PJSK_INTEL_FONT_DIR", str(tmp_path / "no-fonts"))
+    store = PjskIntelStore(_intel_settings(tmp_path))
+    await store.initialize()
+    version = "6.4.1.17"
+    report = dict(_report(), data_version=version, from_sha="7ac5c8a49a3e23b45ac1197b5d2dd1f0661bf9f1",
+                  to_sha="789df2a0dae2208f6b60832a3d74ee6712f03dd5")
+    base = dict(report["objects"][0], assets=[])
+    pool = dict(base, entity_type="gacha", entity_id="gacha:912", title="自选清单招募",
+                details=["自选：常驻", "起始：A", "截至：B"])
+
+    def pick(cid, source):
+        return dict(base, entity_type="card", entity_id=f"card:{cid}", change_type="featured",
+                    starts_at=cid, details=["精选于 " + source])
+
+    removed = [pick(cid, pool["title"]) for cid in (875, 1176, 1122, 829, 1208, 939, 719, 1016, 1050, 903)]
+    kept = [pick(cid, "2027" if cid == 1344 else "Memories") for cid in (1344, 1132, 883, 605, 390)]
+    report["objects"] = [pool, *removed, *kept]
+    body = _ingest_body(report, None)
+    await store.ingest(body)
+
+    def refresh(objects, *, guarded=True):
+        updated = dict(report, objects=objects)
+        export = tmp_path / _rid(updated)
+        export.mkdir(exist_ok=True)
+        (export / (_rid(updated) + ".report.json")).write_text(json.dumps(updated), encoding="utf8")
+        return reindex(store.database_path, export, refresh_version=version, apply=True,
+                       require_latest_delivered=guarded)
+
+    revised = [pool, *kept]
+    with pytest.raises(ValueError, match="回执"):
+        refresh(revised)
+    await store.finish_delivery(body["report_id"], "default", "receipt")
+    with pytest.raises(ValueError, match="缺少已有条目"):
+        refresh(revised, guarded=False)
+    with pytest.raises(ValueError, match="缺少已有条目"):
+        refresh(revised[:-1])
+    with pytest.raises(ValueError, match="缺少已有条目"):
+        refresh([dict(pool, details=[]), *kept])
+    assert "已索引" in refresh(revised)[-1]
+    assert "已建立索引" in refresh(revised)[-1]
+    assert await store.claim_delivery() is None
+    latest = await store.latest_report()
+    assert latest["report_id"] == body["report_id"] and latest["message_id"] == "receipt"
+    data = await store.details("card", version)
+    assert [o["entity_id"] for o in data["items"]] == [o["entity_id"] for o in kept]
+    rows = _numbered_rows(data["items"], 0, 4, group_picks=True)
+    assert [(name, count) for name, count, _ in rows] == [("2027", 1), ("Memories", 4)]
+    for number, obj in enumerate(kept, 1):
+        assert (await store.details("card", version, number))["items"][0]["entity_id"] == obj["entity_id"]
+
+
 async def test_ingest_rejects_bad_token_and_bad_report_id(tmp_path) -> None:
     async with _app(tmp_path) as client:
         body = _ingest_body(_report())

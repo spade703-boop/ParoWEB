@@ -136,7 +136,7 @@ class Panel:
                     draw.text((x + 12, y + 32), "图片待补", DIM, _font(self.fonts, 27, True), "lm")
 
 
-def _card(p, item, number, grid):
+def _card(p, item, number, grid, *, wide=False):
     pics = dict(zip(item.get("art_kinds", []), item.get("images", [])))
     keys = list(
         dict.fromkeys(
@@ -147,6 +147,22 @@ def _card(p, item, number, grid):
     w, y = p.w - 2 * pad, pad
     title = item["title"]
     match = re.match(r"^(\d星|生日限定)\s+(\S+)\s+(.+)$", title)
+    if wide and len(keys) == 1:
+        art_w = p.w // 3
+        art_h = round(art_w * 9 / 16)
+        if keys[0] in pics:
+            p.art(pics[keys[0]], pad, pad, art_w, art_h)
+        else:
+            p.box(pad, pad, art_w, art_h, "#181D27", 15)
+            p.label(pad + art_w // 2, pad + art_h // 2, "卡面待补", 28, DIM, True, "mm")
+        left = art_w + 44
+        p.label(left, 61, f"{number:02d}  /  {item.get('summary') or '精选'}", 28, WARM, True)
+        y = p.lines(left, 97, title, p.w - left - 20, 36, INK, True)
+        for line in item.get("details", []):
+            if line.startswith("开放时间："):
+                y = p.lines(left, y + 12, "首发 " + line[5:15], p.w - left - 20, 26, DIM)
+        p.h = max(art_h + 2 * pad, y + 22)
+        return
     if not grid:
         p.label(pad, y + 20, f"{number:02d}   /   {item.get('summary') or '卡面'}", 31, WARM, True)
         y = p.lines(pad, y + 62, title, w, 49, INK, True) + 10
@@ -601,6 +617,38 @@ def _fortune_panels(rows, entries, fonts, width):
         rows.append(([p], p.h))
 
 
+def _numbered_rows(items, offset, cols, *, group_picks):
+    """分池换行。共用卡保留一个详情编号，在每个来源池下都可找到。"""
+    groups = {}
+    for number, obj in enumerate(items, offset + 1):
+        names = []
+        if group_picks and obj.get("change_type") == "featured":
+            names = [s.removeprefix("精选于 ") for s in obj.get("details", []) if s.startswith("精选于 ")]
+            if not names:
+                names = ["精选成员"]
+        for name in dict.fromkeys(names or [""]):
+            groups.setdefault(name, []).append((number, obj))
+    for name, members in groups.items():
+        for start in range(0, len(members), cols):
+            yield name, len(members), members[start:start + cols]
+
+
+class _PoolRow:
+    """池名和卡片作为一整行分页，防止标题留在上一张图。"""
+    def __init__(self, fonts, width, name, count, cards):
+        self.w = width
+        self.heading = Panel(fonts, width)
+        self.heading.label(width - 24, 37, f"{count} 张", 28, WARM, True, "rm")
+        self.heading.h = self.heading.lines(24, 14, name, width - 171, 32, COOL, True) + 12
+        self.cards = cards
+        self.h = self.heading.h + max(card.h for card in cards)
+
+    def draw(self, target, left, top, height):
+        self.heading.draw(target, left, top, height)
+        for i, card in enumerate(self.cards):
+            card.draw(target, left + i * (card.w + GAP), top + self.heading.h, height - self.heading.h)
+
+
 def render_sheets(category, payload, fonts):
     """保持查询顺序。单条也排不下时由上层统一返回完整文字。"""
     items = payload["items"]
@@ -617,12 +665,15 @@ def render_sheets(category, payload, fonts):
     card_width = (width - 2 * PAD - GAP * (cols - 1)) // cols
     groups, rows, height = [], [], HEADER + FOOTER
     offset = ((payload["page"] or 1) - 1) * payload["page_size"]
-    for start in range(0, len(items), cols):
+    for pool, count, members in _numbered_rows(items, offset, cols, group_picks=grid and category == "card"):
         panels = []
-        for i, obj in enumerate(items[start : start + cols], offset + start + 1):
-            panel = Panel(fonts, card_width)
+        wide = bool(pool and count == 1 and not any(
+            a.get("kind") == "card_trained" for a in members[0][1].get("assets") or []
+        ))
+        for i, obj in members:
+            panel = Panel(fonts, width - 2 * PAD if wide else card_width)
             if category in ("card", "new_card"):
-                _card(panel, obj, i, grid)
+                _card(panel, obj, i, grid, wide=wide)
             elif music_list:
                 _music_overview(panel, obj, i)
             elif category == "other" and not obj.get("images"):
@@ -630,6 +681,8 @@ def render_sheets(category, payload, fonts):
             else:
                 _entry(panel, obj, i)
             panels.append(panel)
+        if pool:
+            panels = [_PoolRow(fonts, width - 2 * PAD, pool, count, panels)]
         h = max(p.h for p in panels)
         if h + HEADER + FOOTER > MAX_HEIGHT:
             return []

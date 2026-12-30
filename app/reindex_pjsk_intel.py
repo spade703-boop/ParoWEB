@@ -11,6 +11,31 @@ from app.config import Settings
 from app.services.pjsk_intel import INDEX_INSERT, _counts, index_rows
 
 
+def _verified_wish_fix(report, missing, existing):
+    """6.4.1.17 单期纠错。只允许将自选清单的十个展示位从查询索引中移出。"""
+    if (
+        report["data_version"] != "6.4.1.17"
+        or report["from_sha"] != "7ac5c8a49a3e23b45ac1197b5d2dd1f0661bf9f1"
+        or report["to_sha"] != "789df2a0dae2208f6b60832a3d74ee6712f03dd5"
+    ):
+        return False
+    showcase = {875, 1176, 1122, 829, 1208, 939, 719, 1016, 1050, 903}
+    if missing != {("card", f"card:{cid}") for cid in showcase}:
+        return False
+    for kind, key, change, payload in existing:
+        if (kind, key) not in missing:
+            continue
+        sources = [line for line in json.loads(payload).get("details", []) if line.startswith("精选于 ")]
+        if change != "featured" or sources != ["精选于 自选清单招募"]:
+            return False
+    pools = {o["entity_id"]: o for o in report["objects"] if o["entity_type"] == "gacha"}
+    lines = pools.get("gacha:912", {}).get("details", [])
+    if not all(any(line.startswith(prefix) for line in lines) for prefix in ("自选：", "起始：", "截至：")):
+        return False
+    cards = {(o["entity_id"], o["change_type"]) for o in report["objects"] if o["entity_type"] == "card"}
+    return cards == {(f"card:{cid}", "featured") for cid in (1344, 1132, 883, 605, 390)}
+
+
 def _read(path: Path):
     report = json.loads(path.read_text(encoding="utf-8"))
     canonical = json.dumps(report, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
@@ -85,11 +110,14 @@ def reindex(
                 continue
             if refresh_version:
                 existing = db.execute(
-                    "SELECT entity_type, entity_id FROM pjsk_intel_entities WHERE report_id=?",
+                    "SELECT entity_type, entity_id, change_type, payload FROM pjsk_intel_entities WHERE report_id=?",
                     (current or original,),
                 ).fetchall()
-                if set(existing) - {row[1:3] for row in rows}:
+                missing = {row[:2] for row in existing} - {row[1:3] for row in rows}
+                if missing and not (require_latest_delivered and _verified_wish_fix(report, missing, existing)):
                     raise ValueError(f"{version} 回放缺少已有条目，已停止刷新")
+                if missing:
+                    results.append(f"{version} 已核对自选池 10 个展示位与生日池 5 张精选，原报告保留")
             if apply:
                 db.executemany(INDEX_INSERT, rows)
                 db.execute(
