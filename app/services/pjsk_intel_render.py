@@ -1,4 +1,4 @@
-"""国服情报图。使用 AkitoBot 的深色徽标与橙蓝配色，所有素材只读本地缓存。"""
+"""国服与日服更新图。使用 AkitoBot 的深色徽标与橙蓝配色，所有素材只读本地缓存。"""
 
 from __future__ import annotations
 
@@ -6,11 +6,23 @@ import base64
 import io
 import math
 import re
+from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
+
+# Disjoint sections. Furniture shares the world list.
+OTHER_TOPICS = {
+    "costume": ("costume",),
+    "shop": ("shop",),
+    "stamp": ("stamp",),
+    "honor": ("honor",),
+    "avatar": ("avatar", "player_frame", "penlight"),
+    "profile": ("profile", "profile_background"),
+    "world": ("mysekai",),
+}
 
 TOPICS = {
     "card": ("卡面图鉴", "张", "看卡"),
@@ -20,6 +32,13 @@ TOPICS = {
     "pack": ("礼包与付费商品", "件", "看礼包"),
     "event": ("活动与奖励", "项", "看活动"),
     "other": ("其他变更", "项", "看其他"),
+    "costume": ("角色服装", "组", "看服装"),
+    "shop": ("商店上新", "项", "看商店"),
+    "stamp": ("表情贴纸", "张", "看表情"),
+    "honor": ("称号与羁绊", "组", "看称号"),
+    "avatar": ("虚拟装扮与应援", "项", "看装扮"),
+    "profile": ("个人资料与档案", "项", "看资料"),
+    "world": ("我的「世界」更新", "项", "看世界更新"),
     "correction": ("内容修正", "项", "看修正"),
 }
 INK, SUB, DIM = "#FFF8EF", "#D0D3DF", "#A6ADBF"
@@ -237,6 +256,121 @@ def _levels(p, y, line, *, left=None):
 _LEVEL_LINE = re.compile(r"(?:(?:EASY|NORMAL|HARD|EXPERT|MASTER|APPEND) \d+\s*)+")
 
 
+def _new_card_row(p, item, number):
+    """Pair each card's two illustrations horizontally, keeping the full title."""
+    pics = dict(zip(item.get("art_kinds", []), item.get("images", [])))
+    trained = any(a.get("kind") == "card_trained" for a in item.get("assets", []))
+    width = (p.w - 36) // 2
+    height = round(width * 9 / 16)
+    for i, key in enumerate(("card", "card_trained") if trained else ("card",)):
+        x = 14 + i * (width + 8)
+        if pics.get(key):
+            p.art(pics[key], x, 14, width, height, 12)
+        else:
+            p.box(x, 14, width, height, "#191C26", 12)
+            p.label(x + width // 2, 14 + height // 2, "卡面待补", 25, DIM, True, "mm")
+    name, title = "", item["title"]
+    match = re.match(r"^(\d星|生日限定)\s+(\S+)\s+(.+)$", title)
+    if match:
+        rarity, character, title = match.groups()
+        name = character + "   " + rarity
+    y = height + 24
+    p.label(18, y + 21, f"{number:02d}", 27, WARM, True)
+    y = p.lines(72, y, name, p.w - 90, 32, INK, True, leading=10) if name else y + 42
+    date = next((line[10:21].replace("-", "/") for line in item.get("details", [])
+                 if line.startswith("开放时间：")), "")
+    if not trained:
+        right = width + 32
+        p.label(right, 14 + height // 2 - 21, "单幅卡面", 26, DIM, True)
+        p.label(right, 14 + height // 2 + 22, date, 25, COOL)
+    elif date and _font(p.fonts, 32, True).getlength(name) + 265 < p.w:
+        p.label(p.w - 18, height + 45, date, 25, COOL, True, "rm")
+    p.h = p.lines(18, y, title, p.w - 36, 29, SUB, leading=9) + 16
+
+
+def _scope_strip(p, item, x, y, width, *, max_width=214):
+    """Only the boundary and exception cards, never the entire lineup."""
+    markers = item["scope"]["cards"]
+    gap = 22
+    w = min(max_width, (width - gap * (len(markers) - 1)) // len(markers))
+    h = round(w * 9 / 16)
+    for marker, image in zip(markers, item["scope_images"]):
+        role = marker["role"]
+        color = "#FF918E" if role == "不含" else COOL
+        p.art(image, x, y, w, h, 10)
+        p.label(x + w // 2, y + h + 23, role, 25, color, True, "mm")
+        x += w + gap
+    return y + h + 45
+
+
+def _scope_caption(item, line):
+    # The full text remains available to clients without cached art.
+    count = line.split("　", 1)[0] if line.startswith("收录：") else ""
+    note = item["scope"].get("note", "").replace("另含 ", "含 ")
+    return "　·　".join(filter(None, (count, note)))
+
+
+def _wrap_scope(text, fonts, size, width):
+    """Prefer breaking between the range and exclusions, keeping card titles intact."""
+    font = _font(fonts, size, False)
+    lines, current = [], ""
+    for part in re.split(r"(?<=，)(?=不含|另含|剔除|其中|仅含)|(?<=　)|(?<=、)(?=[^、]+「)", text):
+        if current and font.getlength(current + part) > width:
+            lines.append(current.rstrip("，　、"))
+            current = ""
+        current += part
+    return "\n".join([*lines, current])
+
+
+def _gacha_overview(p, item, number):
+    """Overview retains the banner, period, lineup and rate. Page queries keep full terms."""
+    art = item.get("images") or []
+    left = 22
+    if art:
+        p.art(art[0], 16, 16, 290, 138, 12, "white")
+        left = 328
+    width = p.w - left - 22
+    p.label(left, 35, f"{number:02d}", 27, WARM, True)
+    title = ("更新 · " if item.get("change_type") == "updated" else "") + item["title"]
+    y = p.lines(left + 53, 12, title, width - 53, 34, INK, True, leading=10)
+    lines = [s.replace("（北京时间）", "") for s in item.get("details", [])]
+    dates = [_date_range(s) for s in lines if " ～ " in s or s.startswith(("开放时间：", "截止："))]
+    rates = [s.removeprefix("通常抽取 ").replace(" 合计 ", " ") for s in lines if s.startswith("通常抽取 ")]
+    meta = "   ·   ".join(dates + rates)
+    if dates and rates and _font(p.fonts, 27, True).getlength(meta) > width:
+        meta = "   ·   ".join(dates) + "\n" + "   ·   ".join(rates)
+    y = p.lines(left, y + 2, meta, width, 27, COOL, True, leading=9)
+    for line in lines:
+        if item.get("scope_images") and line.startswith(("收录：", "范围：")):
+            caption = _scope_caption(item, line)
+            if caption:
+                y = p.lines(left, y + 2, caption, width, 27, SUB, leading=9)
+            y = _scope_strip(p, item, left, y + 8, width, max_width=182)
+            continue
+        if line.startswith("精选："):
+            labels = re.split(r"、(?=(?:\d星|生日限定)\s)", line[3:])
+            names = [re.match(r"^(?:\d星|生日限定)\s+(\S+)", label) for label in labels]
+            if all(names):
+                members = list(dict.fromkeys(m[1] for m in names))
+                line = "精选 " + "、".join(members)
+                if len(members) < len(labels):
+                    line += f"（共 {len(labels)} 张）"
+        elif not line.startswith(("自选：", "收录：", "范围：")):
+            continue
+        size = 28
+        while size > 25 and _font(p.fonts, size, False).getlength(line) > width:
+            size -= 1
+        if line.startswith(("范围：", "收录：")):
+            line = _wrap_scope(line, p.fonts, size, width)
+        if line.startswith("精选 ") and _font(p.fonts, size, False).getlength(line) > width:
+            names = line[3:].split("、")
+            if len(names) > 1:
+                half = (len(names) + 1) // 2
+                line = "精选 " + "、".join(names[:half]) + "\n" + "、".join(names[half:])
+        y = p.lines(left, y + 3, line, width, size, SUB, leading=9)
+    p.h = max(y + 15, 170 if art else 0)
+
+
 def _music_overview(p, item, number):
     """封面与三行文字并排。长标题或额外说明自然增高，不截断条目。"""
     images = item.get("images") or []
@@ -399,6 +533,232 @@ def _date_range(line):
     return line
 
 
+_BEIJING = timezone(timedelta(hours=8))
+
+
+def _period(item):
+    def stamp(value):
+        if type(value) not in (int, float) or not 0 < value < 253402214400000:
+            return ""
+        return datetime.fromtimestamp(value / 1000, _BEIJING).strftime("%Y-%m-%d %H:%M")
+
+    start, end = stamp(item.get("starts_at")), stamp(item.get("ends_at"))
+    if start and end:
+        return _date_range(f"{start} ～ {end}")
+    if start or end:
+        return ("起 " + start) if start else ("至 " + end)
+    return "  ".join(s.replace("（北京时间）", "") for s in item.get("details") or []
+                     if " ～ " in s or s.startswith(("上架：", "开放时间：", "截止：")))
+
+
+def _overview_title(item):
+    if item.get("change_type") == "updated":
+        return ("补图 · " if item.get("summary") == "补图" else "更新 · ") + item["title"]
+    return item["title"]
+
+
+def _pack_overview(p, item, number):
+    art = item.get("images") or item.get("decorations") or []
+    lines = item.get("details") or []
+    costs = [s.removeprefix("售价：").removeprefix("兑换：") for s in lines
+             if s.startswith(("售价：", "兑换：", "商城价 ", "限购", "解锁等级", "价格："))
+             or s.endswith(" 日元")]
+    x = 18
+    if art:
+        p.art(art[0], x, 16, 168, 90, 11, "white")
+        x += 184
+    p.label(x, 34, f"{number:02d}", 26, WARM, True)
+    y = p.lines(x + 48, 12, _overview_title(item), p.w - x - 64, 31, INK, True, leading=9)
+    if costs:
+        y = p.lines(x, y + 3, "  ·  ".join(costs), p.w - x - 16, 27, WARM, True, leading=8)
+    y = max(y, 106 if art else 0)
+    # Stop before storefront-only extras. Show two core items to distinguish same-price offers.
+    contents = []
+    for line in lines:
+        if line.startswith("■公式ストア"):
+            break
+        if line.startswith(("・", "•")) or (not line.startswith(("兑换：", "售价：", "※")) and "×" in line):
+            contents.append(line.lstrip("・• "))
+    if contents:
+        sample = " + ".join(contents[:2]) + (" 等" if len(contents) > 2 else "")
+        y = p.lines(18, y + 2, sample, p.w - 36, 26, SUB, leading=8)
+    p.h = p.lines(18, y + 5, _period(item), p.w - 36, 26, COOL, leading=8) + 12
+
+
+def _event_overview(p, item, number):
+    lines = item.get("details") or []
+    kind = item["entity_type"]
+    tag = {"login_bonus": "登录", "virtual_live": "Live", "mission": "任务",
+           "event": "活动"}.get(kind, "限时")
+    info = ""
+    if kind == "login_bonus":
+        days = sum(bool(re.match(r"第\s*\d+\s*天", s)) for s in lines)
+        if days:
+            info = f"{days} 天奖励"
+    elif kind == "virtual_live":
+        if item["title"].startswith("付费回放"):
+            tag = "回放"
+            info = " / ".join(s for s in lines if "水晶 ×" in s)
+        else:
+            info = next((s.split(" · ")[0] for s in lines if re.match(r"共 \d+ 场", s)), "")
+    elif kind == "event":
+        info = next((s.removeprefix("应援队伍：") for s in lines if s.startswith("应援队伍：")), "")
+    else:
+        info = next((s for s in lines if s.startswith(("最多可选", "个人资料装饰", "高级通行证", "生日　"))
+                     or re.fullmatch(r"共 \d+ 项兑换", s)), "")
+        if "项兑换" in info:
+            tag = "兑换"
+        if any(s.startswith("每次求签") for s in lines):
+            tag = "求签"
+            info = "  ·  ".join(s for s in lines if "种签文" in s or s.startswith("每次求签"))
+    p.label(20, 34, f"{number:02d}", 28, WARM, True)
+    p.label(20, 77, tag, 26, DIM, True)
+    art = item.get("images") or []
+    x = 110
+    if art:
+        p.art(art[0], x, 12, 152, 90, 10)
+        x += 171
+    y = p.lines(x, 9, _overview_title(item), p.w - x - 18, 34, INK, True, leading=10)
+    meta = "   ·   ".join(filter(None, (_period(item), info)))
+    if not meta and lines:
+        meta = lines[0]
+    y = p.lines(x, y + 3, meta, p.w - x - 18, 27, COOL, leading=9)
+    p.h = max(y + 12, 114 if art else 102)
+
+
+_OTHER_TAGS = {
+    "costume": "服装", "mysekai": "世界", "shop": "商店", "stamp": "表情",
+    "honor": "称号", "profile_background": "背景", "profile": "资料",
+    "player_frame": "头像框", "avatar": "装扮", "penlight": "应援棒",
+}
+
+
+def _other_variants(items):
+    # Only combine adjacent size variants. Keep the original numbers for detail lookups.
+    rows = []
+    for number, obj in enumerate(items, 1):
+        match = re.fullmatch(r"(.+)/([SML])", obj["title"]) if obj["entity_type"] == "mysekai" else None
+        if match:
+            base, size = match.groups()
+            key = (base, obj.get("change_type"), obj.get("starts_at"), obj.get("ends_at"))
+            if rows and rows[-1].get("_size_key") == key and size not in rows[-1]["_sizes"]:
+                last = rows[-1]
+                last["_sizes"].append(size)
+                last["title"] = base + " · " + "/".join(last["_sizes"])
+                last["_last"] = number
+                continue
+            obj = dict(obj, _size_key=key, _sizes=[size])
+        rows.append(dict(obj, _first=number))
+    return rows
+
+
+def _other_overview(p, item):
+    tag = _OTHER_TAGS.get(item["entity_type"], "其他")
+    number = f"{item['_first']:02d}"
+    if "_last" in item:
+        number += f"–{item['_last']:02d}"
+    p.label(14, 35, number, 24, WARM, True)
+    title = _overview_title(item).removeprefix("[スタンプ]").removeprefix("个人资料 · ")
+    if " · アナザーボーカルver. · " in title:
+        title = title.replace(" · アナザーボーカルver. · ", " · ")
+        tag = "演唱"
+    if "_last" in item:
+        title = title.replace("リミテッドスタイル ", "限定 ").replace("のぬいぐるみ", "玩偶")
+    tag_x = max(96, 24 + math.ceil(_font(p.fonts, 24, True).getlength(number)))
+    p.label(tag_x, 35, tag, 25, COOL, True)
+    art = (item.get("images") or [])[:3]
+    right = p.w - 14 - 66 * len(art)
+    for i, picture in enumerate(art):
+        p.art(picture, right + i * 66, 9, 60, 60, 9, "white")
+    x = tag_x + 86
+    size = 30
+    while size > 27 and _font(p.fonts, size, True).getlength(title) > right - x - 6:
+        size -= 1
+    y = p.lines(x, 14, title, right - x - 6, size, INK, True, leading=10)
+    p.h = max(y + 13, 78 if art else 67)
+
+
+def _illustrated_row(p, item, n):
+    """Align the title with the thumbnail, even when the caption wraps."""
+    size = 186
+    left = 94 + size + 28
+    title = _overview_title(item).removeprefix("[スタンプ]")
+    width = p.w - left - 28
+    end = p.lines(left, 0, title, width, 36, INK, True, leading=12)
+    center = max(size // 2 + 16, end // 2 + 16)
+    shift = center - end // 2
+    p.parts = [(op, x, y + shift, args) for op, x, y, args in p.parts]
+    p.label(22, center, f"{n:02d}", 28, WARM, True)
+    p.art(item["images"][0], 94, center - size // 2, size, size, 16, "white")
+    y = center + end // 2 + 5
+    for line in item.get("details") or []:
+        if line and line != item["title"]:
+            y = p.lines(left, y, line.replace("（北京时间）", ""), width, 27, SUB, leading=10)
+    p.h = max(y, center + size // 2) + 16
+
+
+def _catalog_row(p, item, n):
+    """Keep acquisition, prices and dates on distinct lines."""
+    kind = item["entity_type"]
+    title = _overview_title(item)
+    details = [s.replace("（北京时间）", "") for s in item.get("details") or [] if s]
+    p.label(22, 39, f"{n:02d}", 28, WARM, True)
+    x, width = 86, p.w - 112
+    y = p.lines(x, 15, title, width, 34, INK, True, leading=11)
+    if kind == "costume":
+        fields = []
+        for line in details:
+            if line.startswith(("部位：", "稀有度：")):
+                continue
+            if line.startswith("服装："):
+                outfits = re.split(r"(?<=）)、", line[3:])
+                for outfit in outfits:
+                    fit = re.fullmatch(r"(.+)（(男性服装|女性服装|通用服装)）", outfit)
+                    if fit:
+                        name, label = fit.groups()
+                        outfit = label if name == item["title"] else f"{label}　·　{name}"
+                    elif outfit.startswith(item["title"] + "（") and outfit.endswith("）"):
+                        outfit = "适用：" + outfit[len(item["title"]) + 1:-1]
+                    elif "（" in outfit and outfit.endswith("）"):
+                        name, characters = outfit[:-1].rsplit("（", 1)
+                        fields.append(name)
+                        outfit = "适用：" + characters
+                    fields.append(outfit)
+            else:
+                fields.append(line)
+    elif kind == "shop":
+        fields = []
+        for line in details:
+            if line.startswith("商店：") and any(s.startswith("售价：") for s in details):
+                continue
+            fields.extend(re.split(
+                r" · (?=开放时间：|上架：|\d{4}-\d\d-\d\d )", line))
+        shop = next((s[3:] for s in details if s.startswith("商店：")), "")
+        if shop:
+            fields = [shop + "　·　" + s if s.startswith("售价：") else s for s in fields]
+    else:
+        fields = details
+    for line in fields:
+        if kind == "honor" and " · " in line:
+            name, requirement = line.split(" · ", 1)
+            if not title.endswith(" · " + name):
+                y = p.lines(x, y + 9, name, width, 30, INK, True, leading=10)
+            line = requirement
+        stamp = line.startswith(("上架：", "截止：", "开放时间：")) or re.match(r"^\d{4}-\d\d-\d\d ", line)
+        text = _date_range(line) if stamp else line
+        size = 28
+        while size > 25 and _font(p.fonts, size, False).getlength(text) > width:
+            size -= 1
+        if _font(p.fonts, size, False).getlength(text) > width:
+            size = 28
+            if kind == "costume" and text.startswith("获取：["):
+                text = text.replace("]", "]\n", 1)
+            if kind == "shop":
+                text = text.replace("　·　售价：", "\n售价：")
+        y = p.lines(x, y + 3, text, width, size, COOL if stamp else SUB, leading=10)
+    p.h = y + 16
+
+
 def _other_row(p, item, n):
     """无配图的装扮、家具和商店条目用紧凑文字行，长说明自动换行。"""
     title = item["title"]
@@ -427,8 +787,18 @@ def _entry(p, item, n):
     lines = [s.replace("（北京时间）", "") for s in item.get("details") or [] if s]
     art = item.get("images") or []
     x, y, bottom = 30, 24, 0
+    if kind == "profile" and len(art) > 1:
+        p.label(p.w - 30, y + 26, f"{n:02d}", 31, WARM, True, "rm")
+        y = p.lines(30, y, item["title"], p.w - 145, 40, INK, True) + 10
+        cols = 8
+        step = (p.w - 60) // cols
+        for i, picture in enumerate(art):
+            p.art(picture, 30 + i % cols * step, y + i // cols * step, step - 8, step - 8, 10, "white")
+        y += math.ceil(len(art) / cols) * step
+        p.h = p.lines(30, y + 8, " · ".join(lines), p.w - 60, 26, SUB) + 22
+        return
     if art:
-        w, h = {"music": (216, 216), "billing_pack": (268, 140), "gacha": (268, 127)}.get(kind, (258, 159))
+        w, h = {"stamp": (180, 180), "music": (216, 216), "billing_pack": (268, 140), "gacha": (268, 127)}.get(kind, (258, 159))
         p.art(art[0], x, 30, w, h, 16, "white" if kind in ("billing_pack", "gacha") else "#191C26")
         x += w + 30
         bottom = 30 + h
@@ -493,8 +863,14 @@ def _entry(p, item, n):
             y = _levels(p, y, line)
         elif line.startswith("精选："):
             y = _pickups(p, y, line, item.get("pick_images", []))
-        elif kind == "gacha" and line.startswith("范围："):
-            y = p.lines(30, y, line[3:], p.w - 60, 28, SUB) + 8
+        elif kind == "gacha" and item.get("scope_images") and line.startswith(("范围：", "收录：")):
+            caption = _scope_caption(item, line)
+            if caption:
+                y = p.lines(30, y, caption, p.w - 60, 28, SUB)
+            y = _scope_strip(p, item, 30, y + 8, p.w - 60, max_width=256) + 8
+        elif kind == "gacha" and line.startswith(("范围：", "收录：")):
+            text = _wrap_scope(line.removeprefix("范围："), p.fonts, 28, p.w - 60)
+            y = p.lines(30, y, text, p.w - 60, 28, SUB) + 8
         elif kind == "gacha" and line.startswith(("不含：", "未入选：")):
             y = p.lines(30, y, line, p.w - 60, 28, WARM) + 8
         elif kind == "gacha" and (cost := re.match(r"^(单抽|十连|\d+ 连)：(.+)$", line)):
@@ -522,7 +898,7 @@ def _sheet_heading(category, payload, sheet, count):
     page = payload["page"]
     total = payload["total"]
     quantity = f"{total} {unit}"
-    edition = "国服资源预告 · 待确认" if preview else ("国服 " + payload["version"]).rstrip()
+    edition = "国服资源预告 · 待确认" if preview else (("日服 " if payload["source"] == "master:jp" else "国服 ") + payload["version"]).rstrip()
     if page and category in ("card", "new_card"):
         title = "卡面详情"
     if category == "card" and not page and not preview:
@@ -540,9 +916,54 @@ def _sheet_heading(category, payload, sheet, count):
     return title, quantity, edition
 
 
+def other_sections(payload):
+    prefix = "日服" if payload["source"] == "master:jp" else ""
+    suffix = payload.get("query_version", "")
+    sections = []
+    for category, kinds in OTHER_TOPICS.items():
+        items = [o for o in payload["items"] if o["entity_type"] in kinds]
+        if not items:
+            continue
+        title, _, command = TOPICS[category]
+        examples = list(dict.fromkeys(o["title"].removeprefix("[スタンプ]").removeprefix("个人资料 · ")
+                                      .replace(" · アナザーボーカルver. · ", " · ") for o in items))
+        example = "、".join(examples[:2])
+        if len(example) > 32:
+            example = examples[0]
+        if len(example) > 32:
+            example = example[:31] + "…"
+        elif len(examples) > 2 or (len(examples) > 1 and example == examples[0]):
+            example += " 等"
+        section = dict(command=(prefix + command + " " + suffix).strip(), count=len(items),
+                       title=title, example=example)
+        if category == "world":
+            furniture = sum(o["entity_id"].startswith("mysekai_fixture:") for o in items)
+            if furniture:
+                section["example"] = f"家具 {furniture} 件"
+                if len(items) > furniture:
+                    section["example"] += f"、其他更新 {len(items) - furniture} 项"
+        sections.append(section)
+    return sections
+
+
+def _directory(payload, fonts):
+    width = 1160
+    rows = []
+    for section in payload["sections"]:
+        panel = Panel(fonts, width - 2 * PAD)
+        y = panel.lines(24, 15, section["command"], panel.w - 190, 38, WARM, True)
+        panel.label(panel.w - 26, 42, f"{section['count']} 项", 32, COOL, True, "rm")
+        panel.h = panel.lines(24, y + 8, section["title"] + "   ·   " + section["example"],
+                              panel.w - 48, 27, SUB, leading=10) + 17
+        rows.append(([panel], panel.h))
+    return [_sheet("other", payload, fonts, rows, width, 1, 1)]
+
+
 def _sheet_footer(category, payload):
-    cmd = TOPICS[category][2]
-    version = "预告" if payload["source"] == "preview:sc" else payload["version"]
+    cmd = ("日服" if payload["source"] == "master:jp" else "") + TOPICS[category][2]
+    version = "预告" if payload["source"] == "preview:sc" else payload.get("query_version", payload["version"])
+    if category == "other" and payload.get("sections"):
+        return "发送橙色指令查看对应分类", ""
     page, pages = payload["page"], payload["pages"]
     cards = category in ("card", "new_card")
     hint = extra = ""
@@ -562,7 +983,8 @@ def _sheet_footer(category, payload):
     elif cards and not page and len(payload["items"]) > 1 and any(
         a.get("kind") == "card_trained" for o in payload["items"] for a in o.get("assets") or []
     ):
-        extra = "上方特训前，下方特训后"
+        side_by_side = category == "new_card" and payload["source"] != "preview:sc"
+        extra = "左侧特训前，右侧特训后" if side_by_side else "上方特训前，下方特训后"
     return hint, extra
 
 
@@ -629,8 +1051,43 @@ def _numbered_rows(items, offset, cols, *, group_picks):
         for name in dict.fromkeys(names or [""]):
             groups.setdefault(name, []).append((number, obj))
     for name, members in groups.items():
+        if name and len(members) > 4:
+            yield name, len(members), members
+            continue
         for start in range(0, len(members), cols):
             yield name, len(members), members[start:start + cols]
+
+
+def _pool_summary(fonts, width, name, members, pools):
+    panel = Panel(fonts, width)
+    numbers = [n for n, _ in members]
+    refs = (f"{numbers[0]:02d}–{numbers[-1]:02d}" if numbers[-1] - numbers[0] + 1 == len(numbers)
+            else "、".join(f"{n:02d}" for n in numbers))
+    if len(refs) <= 7:
+        panel.label(width - 24, 37, refs, 25, WARM, True, "rm")
+        y = panel.lines(24, 14, name, width - 190, 33, INK, True)
+    else:
+        y = panel.lines(24, 14, name, width - 48, 33, INK, True)
+        y = panel.lines(24, y, refs, width - 48, 25, WARM)
+    for pool in pools:
+        if pool.get("scope_images"):
+            right = width // 2
+            bottom = _scope_strip(panel, pool, right, y + 3, width - right - 24)
+            if period := _period(pool):
+                y = panel.lines(24, y, period, right - 48, 28, COOL, True)
+            for line in pool.get("details") or []:
+                if line.startswith("收录："):
+                    y = panel.lines(24, y + 6, _scope_caption(pool, line), right - 48, 28, SUB)
+            y = max(y, bottom)
+            continue
+        if period := _period(pool):
+            y = panel.lines(24, y, period, width - 48, 28, COOL, True)
+        for line in pool.get("details") or []:
+            if line.startswith("收录："):
+                text = _wrap_scope(line, fonts, 28, width - 48)
+                y = panel.lines(24, y, text, width - 48, 28, SUB)
+    panel.h = y + 12
+    return panel
 
 
 class _PoolRow:
@@ -654,12 +1111,23 @@ def render_sheets(category, payload, fonts):
     items = payload["items"]
     if not items or not (fonts / "NotoSansSC-Regular.otf").is_file():
         return []
+    if category == "other" and payload.get("sections") and not payload["page"]:
+        return _directory(payload, fonts)
     grid = category in ("card", "new_card") and not payload["page"]
     cols = min(4, len(items)) if grid else 1
-    width = 1520 if cols == 4 else 1250
+    compact_cards = grid and category == "new_card" and len(items) > 1 and payload["source"] != "preview:sc"
+    if compact_cards:
+        cols = 2 if len(items) <= 20 else 3
+    compact = (category in ("pack", "event", "world") and not payload["page"]
+               and len(items) > 1 and payload["source"] != "preview:sc")
+    if compact and category == "pack":
+        cols = 2
+    if compact and category == "world":
+        items = _other_variants(items)
+    width = 1520 if compact_cards or cols == 4 or (compact and cols == 2) else 1250
     music_list = category == "music" and not payload["page"]
     # 限制歌曲总览的长宽比。即使一首歌有很长的标题，也要允许它独立成图。
-    sheet_limit = width * 8 // 5 if music_list else MAX_HEIGHT
+    sheet_limit = width * 8 // 5 if music_list and len(items) > 10 else MAX_HEIGHT
     if grid and cols == 1:
         grid = False
     card_width = (width - 2 * PAD - GAP * (cols - 1)) // cols
@@ -667,21 +1135,41 @@ def render_sheets(category, payload, fonts):
     offset = ((payload["page"] or 1) - 1) * payload["page_size"]
     for pool, count, members in _numbered_rows(items, offset, cols, group_picks=grid and category == "card"):
         panels = []
+        if pool and count > 4:
+            panels.append(_pool_summary(fonts, width - 2 * PAD, pool, members,
+                                        payload.get("card_pools", {}).get(pool, [])))
+            members = []
         wide = bool(pool and count == 1 and not any(
             a.get("kind") == "card_trained" for a in members[0][1].get("assets") or []
         ))
         for i, obj in members:
             panel = Panel(fonts, width - 2 * PAD if wide else card_width)
-            if category in ("card", "new_card"):
+            if obj.get("entity_type") in ("stamp", "avatar", "player_frame", "penlight") and obj.get("images"):
+                _illustrated_row(panel, obj, i)
+            elif obj.get("entity_type") in ("costume", "shop", "honor"):
+                _catalog_row(panel, obj, i)
+            elif compact and category == "pack":
+                _pack_overview(panel, obj, i)
+            elif compact and category == "event":
+                _event_overview(panel, obj, i)
+            elif compact:
+                _other_overview(panel, obj)
+            elif compact_cards:
+                _new_card_row(panel, obj, i)
+            elif category == "gacha" and not payload["page"] and len(items) > 1 and payload["source"] != "preview:sc":
+                _gacha_overview(panel, obj, i)
+            elif category in ("card", "new_card"):
                 _card(panel, obj, i, grid, wide=wide)
             elif music_list:
                 _music_overview(panel, obj, i)
-            elif category == "other" and not obj.get("images"):
+            elif category == "profile" and not payload["page"] and len(obj.get("images", [])) > 1:
+                _entry(panel, dict(obj, details=[]), i)
+            elif (category == "other" or category in OTHER_TOPICS) and not obj.get("images"):
                 _other_row(panel, obj, i)
             else:
                 _entry(panel, obj, i)
             panels.append(panel)
-        if pool:
+        if pool and members:
             panels = [_PoolRow(fonts, width - 2 * PAD, pool, count, panels)]
         h = max(p.h for p in panels)
         if h + HEADER + FOOTER > MAX_HEIGHT:

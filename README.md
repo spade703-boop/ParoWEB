@@ -273,3 +273,11 @@ docker compose -f docker-compose.prod.yml up -d --build
 ## 说明
 
 粉丝向非盈利娱乐功能，与官方无关。公开仓库不含头像素材，部署自有素材前请确认使用权。
+
+## PJSK 更新雷达的区服配置
+
+国服和日服 Worker 共用接收接口与机器人目标群。Compose 中 `pjsk-intel-worker` 保持国服，`pjsk-intel-worker-jp` 使用独立的 `/data/pjsk-intel/jp/`，默认自动推送。日服首次启动只建立基线。临时演练可设置 `PJSK_INTEL_JP_SHADOW=1`，演练期间推进的版本不会自动补发。MySekai 解析服务固定为 `sc`。
+
+查询接口的 `region` 可传 `sc`、`jp`，省略时使用国服。最新报告、历史、总览、分类、图片和运行状态都按区服过滤。日服不使用国服商城价格、资源预告或配图。容器内的日服缩略图目录由 `PARO_PJSK_INTEL_JP_ART_DIR` 指定，默认 `/intel-art-jp`。历史重建使用 `python -m app.reindex_pjsk_intel --region jp ...`，先试运行再按需加 `--apply`。
+
+先升级 AkitoBot，再更新管线、ParoWEB 与共享镜像。日服和国服均使用原有鉴权口令，Bot 根据报告区服和本群订阅决定是否发送。取消订阅的报告保留查询，跳过推送且不生成消息回执。

@@ -88,19 +88,19 @@ def _repair_rank_index(db, current, report, rows):
     return clean, list(index_rows(revision, clean)), removed
 
 
-def _read(path: Path):
+def _read(path: Path, region="sc"):
     report = json.loads(path.read_text(encoding="utf-8"))
     canonical = json.dumps(report, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     if (
         path.name != digest + ".report.json"
         or report.get("schema") != "intel-report-v1"
-        or report.get("source") != "master:sc"
-        or report.get("region") != "sc"
+        or report.get("source") != f"master:{region}"
+        or report.get("region") != region
         or not re.fullmatch(r"\d+(?:\.\d+){2,4}", report.get("data_version") or "")
         or not all(re.fullmatch("[a-f0-9]{40}", report.get(k) or "") for k in ("from_sha", "to_sha"))
     ):
-        raise ValueError(f"{path.name} 不是完整的国服回放报告或摘要不匹配")
+        raise ValueError(f"{path.name} 不是指定区服的完整回放报告或摘要不匹配")
     rows = list(index_rows("history:" + digest, report))
     if not rows or len(set(row[1:3] for row in rows)) != len(rows):
         raise ValueError(f"{path.name} 内容为空或存在重复条目")
@@ -109,8 +109,10 @@ def _read(path: Path):
 
 def reindex(
     database: Path, directory: Path, *, apply: bool = False, refresh_version: str | None = None,
-    require_latest_delivered: bool = False,
+    require_latest_delivered: bool = False, region: str = "sc",
 ) -> list[str]:
+    if region not in ("sc", "jp"):
+        raise ValueError("未知区服")
     if require_latest_delivered and not refresh_version:
         raise ValueError("校验最新回执需要指定单期版本")
     files = sorted(directory.glob("*.report.json"))
@@ -124,17 +126,17 @@ def reindex(
     try:
         db.execute("BEGIN IMMEDIATE" if apply else "BEGIN")
         for path in files:
-            report, rows = _read(path)
+            report, rows = _read(path, region)
             version = report["data_version"]
             if refresh_version is not None and refresh_version != version:
                 raise ValueError("指定版本与回放报告不符")
             matches = db.execute(
                 "SELECT r.report_id, h.revision_id FROM pjsk_intel_reports r "
                 "LEFT JOIN pjsk_intel_query_revisions h ON h.report_id=r.report_id "
-                "WHERE r.source='master:sc' AND json_extract(r.public_json,'$.from_sha')=? "
+                "WHERE r.source=? AND json_extract(r.public_json,'$.from_sha')=? "
                 "AND json_extract(r.public_json,'$.to_sha')=? "
                 "AND COALESCE(json_extract(r.public_json,'$.data_version'),'')=?",
-                (report["from_sha"], report["to_sha"], refresh_version or ""),
+                (f"master:{region}", report["from_sha"], report["to_sha"], refresh_version or ""),
             ).fetchall()
             if len(matches) != 1:
                 if require_latest_delivered:
@@ -144,8 +146,8 @@ def reindex(
             original, current = matches[0]
             if require_latest_delivered:
                 latest = db.execute(
-                    "SELECT report_id FROM pjsk_intel_reports WHERE source='master:sc' "
-                    "ORDER BY created_at DESC,rowid DESC LIMIT 1"
+                    "SELECT report_id FROM pjsk_intel_reports WHERE source=? "
+                    "ORDER BY created_at DESC,rowid DESC LIMIT 1", (f"master:{region}",)
                 ).fetchone()
                 delivery_sql = "SELECT * FROM pjsk_intel_deliveries WHERE report_id=? ORDER BY target"
                 deliveries = db.execute(delivery_sql, (original,)).fetchall()
@@ -158,7 +160,7 @@ def reindex(
                 results.append(f"{version} 已核对最新报告及群投递回执")
             revision = rows[0][0]
             if current == revision or (current and current.startswith(revision + ":rank-")):
-                repair = _repair_rank_index(db, current, report, rows) if require_latest_delivered else None
+                repair = _repair_rank_index(db, current, report, rows) if require_latest_delivered and region == "sc" else None
                 if not repair:
                     results.append(f"{version} 已建立索引")
                     continue
@@ -171,7 +173,7 @@ def reindex(
                     (current or original,),
                 ).fetchall()
                 missing = {row[:2] for row in existing} - {row[1:3] for row in rows}
-                if missing and not (require_latest_delivered and _verified_wish_fix(report, missing, existing)):
+                if missing and not (region == "sc" and require_latest_delivered and _verified_wish_fix(report, missing, existing)):
                     raise ValueError(f"{version} 回放缺少已有条目，已停止刷新")
                 if missing:
                     results.append(f"{version} 已核对自选池 10 个展示位与生日池 5 张精选，原报告保留")
@@ -195,10 +197,11 @@ def reindex(
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path, help="离线回放的 reports 目录")
+    parser.add_argument("--region", choices=("sc", "jp"), default="sc")
     parser.add_argument("--apply", action="store_true", help="写入独立查询索引，保留原始报告与投递记录")
     parser.add_argument("--refresh-version", help="仅刷新同版本、同起止提交的一份已发布报告的查询索引")
     parser.add_argument("--require-latest-delivered", action="store_true", help="仅刷新已收到群消息回执的最新一期")
     args = parser.parse_args()
     print(*reindex(Settings.from_env().database_path, args.directory,
-                   apply=args.apply, refresh_version=args.refresh_version,
+                   apply=args.apply, region=args.region, refresh_version=args.refresh_version,
                    require_latest_delivered=args.require_latest_delivered), sep="\n")

@@ -360,7 +360,7 @@ async def test_push_and_overview_use_same_index_without_sending_on_query(tmp_pat
     second = dict(_report(to_sha="c"*40), data_version="6.4.1.17", summary="第二期")
     for report in (first, second):
         await store.ingest(_ingest_body(report, None))
-    monkeypatch.setattr(store, "_overview_png", lambda version, stamp, rows: version.encode())
+    monkeypatch.setattr(store, "_overview_png", lambda version, stamp, rows, region: version.encode())
     assert (await store.overview())["version"] == "6.4.1.17"
     assert await store.overview("1.2.3") is None
     for report in (first, second):
@@ -372,7 +372,7 @@ async def test_push_and_overview_use_same_index_without_sending_on_query(tmp_pat
         assert base64.b64decode(push["image_png_base64"]).decode() == report["data_version"]
         await store.finish_delivery(rid, target, "receipt")
     assert await store.claim_delivery() is None
-    def broken(*args):
+    def broken(*args, **kwargs):
         raise ValueError("missing fonts")
     monkeypatch.setattr(store, "_overview_png", broken)
     assert (await store.push_payload(rid, summary))["image_png_base64"] is None
@@ -761,3 +761,266 @@ async def test_art_supplement_latest_only_and_idempotent(tmp_path):
     claimed = [await store.claim_delivery() for _ in range(3)]
     assert claimed[0] and claimed[1] and not claimed[2]
     assert any("看礼包" in c[2] for c in claimed if c)
+
+
+async def test_regional_queries_and_duplicate_commits(tmp_path, monkeypatch):
+    monkeypatch.setenv("PARO_PJSK_INTEL_FONT_DIR", str(tmp_path / "none"))
+    url = "/internal/v1/pjsk-intel/"
+    bot = {"Authorization": "Bearer " + BOT_TOKEN}
+    worker = {"Authorization": "Bearer " + INGEST_TOKEN}
+    async with _app(tmp_path) as client:
+        async def submit(report):
+            return await client.post(url + "ingest", headers=worker, json=_ingest_body(report))
+
+        ids = {}
+        for region in ("sc", "jp"):
+            report = dict(_report("master:" + region), region=region, summary=region, data_version="7.2.0.51")
+            report["objects"][0]["title"] = region
+            response = await submit(report)
+            assert response.status_code == 200 and not response.json()["duplicate"]
+            ids[region] = response.json()["report_id"]
+            assert (await submit(dict(report, generated_at=1))).json()["duplicate"]
+        assert (await submit(dict(report, region="sc"))).status_code == 422
+        assert (await client.get(url + "latest?region=tc", headers=bot)).status_code == 422
+        for region in ("sc", "jp"):
+            async def get(path, **params):
+                if region == "jp":
+                    params["region"] = region
+                return await client.get(url + path, headers=bot, params=params)
+
+            assert (await get("latest")).json()["summary"] == region
+            assert (await get("overview", version="7.2.0.51")).json()["summary"] == region
+            assert (await get("details", version="7.2.0.51", category="music")).json()["items"][0]["title"] == region
+            assert [r["summary"] for r in (await get("history")).json()] == [region]
+            assert (await get("health")).json()["reports"] == 1
+            assert (await get("source-state")).json()[0]["source"] == "master:" + region
+            assert (await get("image/" + ids[region])).status_code == 200
+            assert (await get("image/" + ids["sc" if region == "jp" else "jp"])).status_code == 404
+        assert (await get("details", category="music", version="预告")).status_code == 404
+
+
+async def test_jp_supplement_and_delivery_isolation(tmp_path, monkeypatch):
+    from app.services.pjsk_intel import PjskIntelStore
+
+    store = PjskIntelStore(_intel_settings(tmp_path))
+    await store.initialize()
+    store.art_dir, store.jp_art_dir = tmp_path / "sc", tmp_path / "jp"
+    monkeypatch.setattr(store, "_overview_png", lambda *args, region: region.encode())
+    for region in ("jp", "sc"):
+        report = dict(_report("master:" + region), region=region, summary=region, data_version="7.2.0.51")
+        await store.ingest(_ingest_body(report))
+        directory = store._art_dir(region)
+        directory.mkdir()
+        key = hashlib.sha256(b"music_jacket:jacket_s_900").hexdigest()
+        (directory / (key + ".jpg")).write_bytes(region.encode())
+        item = report["objects"][0]
+        store._attach_art([item], region)
+        assert base64.b64decode(item["images"][0]) == region.encode()
+        await store.record_run("master:" + region, "same", None, "b"*40, "published", None)
+    with sqlite3.connect(store.database_path) as db:
+        assert db.execute("SELECT count(*) FROM pjsk_intel_runs").fetchone()[0] == 2
+    update = dict(_report("supplement:jp"), region="jp")
+    update["objects"][0].update(change_type="updated", entity_id="music:901", summary="补图")
+    await store.ingest(_ingest_body(update))
+    assert (await store.latest_report("jp"))["counts"]["music"] == 2
+    assert (await store.latest_report())["counts"]["music"] == 1
+    for region in ("jp", "sc"):
+        rid, target, summary = await store.claim_delivery()
+        data = await store.push_payload(rid, summary)
+        assert data["region"] == region
+        assert base64.b64decode(data["image_png_base64"]) == region.encode()
+        if region == "jp":
+            await store.skip_delivery(rid, target)
+        else:
+            await store.finish_delivery(rid, target, "123")
+    assert await store.claim_delivery() is None
+    assert (await store.latest_report("jp"))["delivery_status"] is None
+    assert (await store.latest_report())["message_id"] == "123"
+
+
+@pytest.mark.parametrize("source", ["master:sc", "master:jp"])
+@pytest.mark.parametrize("category,count", [("new_card", 8), ("gacha", 11)])
+def test_compact_topic_overview(tmp_path, monkeypatch, source, category, count):
+    from app.services import pjsk_intel_render as render
+
+    class Font:
+        def getlength(self, text):
+            return len(text) * 25
+
+    (tmp_path / "NotoSansSC-Regular.otf").touch()
+    monkeypatch.setattr(render, "_font", lambda *args: Font())
+    labels = []
+
+    def sheet(category, payload, fonts, rows, width, sheet, total):
+        for panels, _ in rows:
+            for panel in panels:
+                labels.extend(part[3][0] for part in panel.parts if part[0] == "text")
+        return b"ok"
+
+    monkeypatch.setattr(render, "_sheet", sheet)
+    item = dict(title="4星 初音ミク 新春限定" if category == "new_card" else "新春招募",
+                assets=[dict(kind="card"), dict(kind="card_trained")], images=["art"],
+                details=["开放时间：2027-01-01 11:00（北京时间）", "精选：4星 初音ミク 新春限定",
+                         "通常抽取 ★4 合计 6%", "附赠：详细奖励"])
+    payload = dict(page=None, source=source, items=[item] * count, page_size=1)
+    assert render.render_sheets(category, payload, tmp_path) == [b"ok"]
+    assert [line for line in labels if line.isdigit()] == [f"{i:02d}" for i in range(1, count + 1)]
+    assert "附赠：详细奖励" not in labels
+    if category == "gacha":
+        assert "精选 初音ミク" in labels and any("★4 6%" in line for line in labels)
+    else:
+        assert "01/01 11:00" in labels and "新春限定" in labels
+
+
+@pytest.mark.parametrize("source", ["master:sc", "master:jp"])
+@pytest.mark.parametrize("category,kind,count", [
+    ("pack", "billing_pack", 29), ("event", "virtual_live", 19), ("world", "mysekai", 31)
+])
+def test_one_sheet_compact_lists(tmp_path, monkeypatch, source, category, kind, count):
+    from app.services import pjsk_intel_render as render
+
+    class Font:
+        def getlength(self, text):
+            return len(text) * 16
+
+    (tmp_path / "NotoSansSC-Regular.otf").touch()
+    monkeypatch.setattr(render, "_font", lambda *args: Font())
+    labels = []
+
+    def sheet(category, payload, fonts, rows, width, sheet, total):
+        assert sum(h + render.GAP for _, h in rows) + render.HEADER + render.FOOTER <= render.MAX_HEIGHT
+        for panels, _ in rows:
+            for panel in panels:
+                labels.extend(part[3][0] for part in panel.parts if part[0] == "text")
+        return b"ok"
+
+    monkeypatch.setattr(render, "_sheet", sheet)
+    lines = ["售价：官方商店 · 免费", "限购 1 次", "・水晶×10", "■公式ストアボーナス", "・专享奖励",
+             "共 48 场 · 首场 2026-12-31 22:58"] + ["完整说明"] * 50
+    items = [dict(entity_type=kind, title=f"记录{i}", details=lines, starts_at=1798686000000,
+                  ends_at=1799636399000) for i in range(count)]
+    payload = dict(page=None, source=source, items=items, page_size=2)
+    assert render.render_sheets(category, payload, tmp_path) == [b"ok"]
+    assert all(f"记录{i}" in labels for i in range(count))
+    assert "完整说明" not in labels
+    if category == "pack":
+        assert "水晶×10" in labels and "专享奖励" not in labels
+        assert any("免费" in s and "限购 1 次" in s for s in labels)
+    if category == "event":
+        assert any("11:00" in s and "共 48 场" in s for s in labels)
+
+
+def test_other_size_variants_keep_detail_numbers():
+    from app.services.pjsk_intel_render import _other_variants
+
+    rows = [dict(entity_type="mysekai", title="玩偶/" + size) for size in "SML"]
+    rows.extend([dict(rows[0], starts_at=100), dict(rows[1], entity_type="shop")])
+    result = _other_variants(rows)
+    assert [r["_first"] for r in result] == [1, 4, 5]
+    assert result[0]["_last"] == 3 and result[0]["title"] == "玩偶 · S/M/L"
+    assert rows[0] == dict(entity_type="mysekai", title="玩偶/S")
+
+
+@pytest.mark.parametrize("region,prefix", [("sc", ""), ("jp", "日服")])
+async def test_other_directory_and_short_commands(tmp_path, monkeypatch, region, prefix):
+    from app.services.pjsk_intel import OTHER_TOPICS, PjskIntelStore
+    from app.services.pjsk_intel_render import _sheet_footer
+
+    monkeypatch.setenv("PARO_PJSK_INTEL_FONT_DIR", str(tmp_path / "no-fonts"))
+    store = PjskIntelStore(_intel_settings(tmp_path))
+    await store.initialize()
+    report = dict(_report("master:" + region), region=region, data_version="7.2.0.51")
+    base = report["objects"].pop()
+    for kinds in OTHER_TOPICS.values():
+        for kind in kinds:
+            report["objects"].append(dict(base, entity_type=kind, entity_id=kind + ":1"))
+    report["objects"].append(dict(base, entity_type="mysekai", entity_id="mysekai_fixture:2"))
+    await store.ingest(_ingest_body(report, image=None))
+    overview = await store.details("other", "", region=region)
+    assert sum(s["count"] for s in overview["sections"]) == overview["total"] == 11
+    assert all(s["command"].startswith(prefix + "看") for s in overview["sections"])
+    assert all("shortcut" not in s for s in overview["sections"])
+    assert "sections" not in await store.details("other", "", 1, region=region)
+    assert await store.details("other", "", region="sc" if region == "jp" else "jp") is None
+    for category, kinds in OTHER_TOPICS.items():
+        result = await store.details(category, "", region=region)
+        assert {i["entity_type"] for i in result["items"]} == set(kinds)
+    furniture = await store.details("furniture", "", region=region)
+    assert furniture == await store.details("world", "", region=region)
+    current = await store.details("profile", "", 1, region=region)
+    history = await store.details("profile", "7.2.0.51", 1, region=region)
+    assert _sheet_footer("profile", current)[0] == f"下一页   {prefix}看资料 2"
+    assert _sheet_footer("profile", history)[0] == f"下一页   {prefix}看资料 7.2.0.51 2"
+
+
+def test_illustrated_and_costume_rows(monkeypatch):
+    from app.services import pjsk_intel_render as render
+
+    class Font:
+        def getlength(self, text):
+            return len(text) * 30
+
+    monkeypatch.setattr(render, "_font", lambda *args: Font())
+    panel = render.Panel(None, 1100)
+    render._illustrated_row(panel, dict(title="贴纸名", images=["picture"], details=["说明"]), 1)
+    title_y = next(y for op, _, y, args in panel.parts if op == "text" and args[0] == "贴纸名")
+    image_y = next(y + args[2] // 2 for op, _, y, args in panel.parts if op == "art")
+    assert title_y == image_y
+    panel = render.Panel(None, 1100)
+    render._catalog_row(panel, dict(title="新春", entity_type="costume", details=[
+        "服装：甲（女性服装）、乙（男性服装）", "部位：上衣", "稀有度：普通", "获取：新春礼包"
+    ]), 1)
+    lines = {args[0]: y for op, _, y, args in panel.parts if op == "text"}
+    assert lines["女性服装　·　甲"] < lines["男性服装　·　乙"] < lines["获取：新春礼包"]
+    assert not any(line.startswith(("部位", "稀有度")) for line in lines)
+
+
+def test_large_featured_pool_keeps_numbers_without_thumbnails(monkeypatch):
+    from app.services import pjsk_intel_render as render
+
+    class Font:
+        def getlength(self, text):
+            return len(text) * 16
+
+    monkeypatch.setattr(render, "_font", lambda *args: Font())
+    items = [dict(change_type="featured", details=["精选于 新春"], starts_at=1)] * 6
+    [(name, count, members)] = render._numbered_rows(items, 8, 4, group_picks=True)
+    assert count == 6
+    pool = dict(starts_at=1798686000000, ends_at=1799636340000, details=["收录：池一 → 池二"])
+    panel = render._pool_summary(None, 1440, name, members, [pool])
+    assert all(op != "art" for op, *_ in panel.parts)
+    text = [args[0] for op, _, _, args in panel.parts if op == "text"]
+    assert "09–14" in text and "收录：池一 → 池二" in text
+    assert render._period(pool) in text
+
+
+def test_banner_scope_images_are_regional_and_all_or_none(tmp_path, monkeypatch):
+    import hashlib
+    from types import SimpleNamespace
+    from app.services import pjsk_intel_render as render
+    from app.services.pjsk_intel import PjskIntelStore
+
+    class Font:
+        def getlength(self, text):
+            return len(text) * 16
+
+    monkeypatch.setattr(render, "_font", lambda *args: Font())
+    store = SimpleNamespace(_art_dir=lambda region: tmp_path / region)
+    markers = [dict(name=n, actor=n, role=r) for n, r in zip("甲乙丙", ("起始", "截至", "不含"))]
+    pool = dict(scope=dict(cards=markers, note="另含 4 张初始卡"),
+                details=["收录：常驻 ★4 共 408 张　原始文字"])
+    for region in ("jp", "sc"):
+        (tmp_path / region).mkdir()
+    for i, m in enumerate(markers):
+        key = hashlib.sha256(("card:" + m["name"]).encode()).hexdigest() + ".jpg"
+        if i == 2:
+            (tmp_path / "sc" / key).write_bytes(b"sc")
+            PjskIntelStore._attach_art(store, [], "jp", pools=[pool])
+            assert "scope_images" not in pool
+        (tmp_path / "jp" / key).write_bytes(b"jp")
+    PjskIntelStore._attach_art(store, [], "jp", pools=[pool])
+    panel = render._pool_summary(None, 1440, "新春", [(n, {}) for n in range(1, 7)], [pool])
+    assert sum(op == "art" for op, *_ in panel.parts) == 3
+    text = "".join(args[0] for op, _, _, args in panel.parts if op == "text")
+    assert all(role in text for role in ("起始", "截至", "不含"))
+    assert not any(word in text for word in ("甲", "乙", "丙", "原始文字", "另含"))

@@ -11,13 +11,16 @@ import hashlib
 import hmac
 import json
 import logging
+from typing import Literal
 
 from fastapi import APIRouter, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.config import Settings
-from app.services.pjsk_intel import PjskIntelStore
+from app.services.pjsk_intel import PjskIntelStore, REGIONS, TOPICS
+
+Region = Literal["sc", "jp"]
 
 logger = logging.getLogger(__name__)
 
@@ -41,7 +44,7 @@ class IngestRequest(BaseModel):
 class RunStatusRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    source: str = Field(min_length=1, max_length=64)
+    source: Literal["master:sc", "master:jp"]
     run_id: str = Field(min_length=1, max_length=64)
     from_sha: str | None = Field(default=None, pattern=r"^[0-9a-f]{40}$")
     to_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
@@ -93,7 +96,7 @@ async def ingest(request: Request, payload: IngestRequest, authorization: str | 
             }
         )
     except ValueError:
-        raise HTTPException(status_code=422, detail="图片不是有效 PNG 或超过大小限制") from None
+        raise HTTPException(status_code=422, detail="报告来源、区服、补图内容或图片无效") from None
     if payload.audit:
         # 审计 JSON 随报告长期保留；这里不回传给公开链路（§10.4）。
         logger.info("pjsk-intel ingest %s audit=%s", payload.report_id[:12], bool(payload.audit))
@@ -115,72 +118,75 @@ async def run_status(request: Request, payload: RunStatusRequest, authorization:
 
 
 @internal_router.get("/source-state")
-async def source_state(request: Request, authorization: str | None = Header(default=None)):
+async def source_state(request: Request, region: Region = "sc", authorization: str | None = Header(default=None)):
     settings = _settings(request)
     try:
         _authenticate(settings, authorization, settings.pjsk_intel_bot_token)
     except HTTPException:
         _authenticate(settings, authorization, settings.pjsk_intel_ingest_token)
-    return await _store(request).source_state()
+    state = await _store(request).source_state(f"master:{region}")
+    return [state] if state else []
 
 
 # -- 查询（§13.3；不改状态，只读）---------------------------------------------
 
 @query_router.get("/latest")
-async def latest(request: Request, authorization: str | None = Header(default=None)):
+async def latest(request: Request, region: Region = "sc", authorization: str | None = Header(default=None)):
     _authenticate(_settings(request), authorization, _settings(request).pjsk_intel_bot_token)
-    report = await _store(request).latest_report()
+    report = await _store(request).latest_report(region)
     if report is None:
-        raise HTTPException(status_code=404, detail="还没有国服更新报告")
+        raise HTTPException(status_code=404, detail=f"还没有{REGIONS[region]}更新报告")
     return report
 
 
 @query_router.get("/overview")
 async def overview(
     request: Request,
+    region: Region = "sc",
     version: str = Query(default="", pattern=r"^(?:[0-9]+(?:\.[0-9]+){2,4})?$", max_length=32),
     authorization: str | None = Header(default=None),
 ):
     _authenticate(_settings(request), authorization, _settings(request).pjsk_intel_bot_token)
-    payload = await _store(request).overview(version)
+    payload = await _store(request).overview(version, region=region)
     if payload is None:
-        raise HTTPException(status_code=404, detail="没有符合条件的国服更新")
+        raise HTTPException(status_code=404, detail=f"没有符合条件的{REGIONS[region]}更新")
     return payload
 
 
 @query_router.get("/history")
-async def history(request: Request, authorization: str | None = Header(default=None), limit: int = 10):
+async def history(request: Request, region: Region = "sc", authorization: str | None = Header(default=None), limit: int = 10):
     _authenticate(_settings(request), authorization, _settings(request).pjsk_intel_bot_token)
-    return await _store(request).history(limit)
+    return await _store(request).history(limit, region=region)
 
 
 @query_router.get("/details")
 async def details(
     request: Request,
-    category: str = Query(pattern="^(card|gacha|music|pack|event|other|new_card|correction)$"),
+    category: str = Query(pattern="^(" + "|".join(TOPICS) + ")$"),
+    region: Region = "sc",
     version: str = Query(default="", pattern=r"^(?:预告|[0-9]+(?:\.[0-9]+){2,4})?$", max_length=32),
     page: int | None = Query(default=None, ge=1, le=9999),
     authorization: str | None = Header(default=None),
 ):
     _authenticate(_settings(request), authorization, _settings(request).pjsk_intel_bot_token)
-    payload = await _store(request).details(category, version, page)
+    payload = await _store(request).details(category, version, page, region=region)
     if payload is None:
-        raise HTTPException(status_code=404, detail="没有符合条件的国服更新")
+        raise HTTPException(status_code=404, detail=f"没有符合条件的{REGIONS[region]}更新")
     return payload
 
 
 @query_router.get("/health")
-async def health(request: Request, authorization: str | None = Header(default=None)):
+async def health(request: Request, region: Region = "sc", authorization: str | None = Header(default=None)):
     _authenticate(_settings(request), authorization, _settings(request).pjsk_intel_bot_token)
-    return await _store(request).health()
+    return await _store(request).health(region)
 
 
 @query_router.get("/image/{report_id}")
-async def report_image(request: Request, report_id: str, authorization: str | None = Header(default=None)):
+async def report_image(request: Request, report_id: str, region: Region = "sc", authorization: str | None = Header(default=None)):
     _authenticate(_settings(request), authorization, _settings(request).pjsk_intel_bot_token)
     if len(report_id) != 64 or any(char not in "0123456789abcdef" for char in report_id):
         raise HTTPException(status_code=422, detail="report_id 格式无效")
-    path = await _store(request).report_image(report_id)
+    path = await _store(request).report_image(report_id, region=region)
     if path is None:
         raise HTTPException(status_code=404, detail="图片不存在或已过期")
     return FileResponse(path, media_type="image/png")

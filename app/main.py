@@ -104,8 +104,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         pump_task = asyncio.create_task(
             pump_pjsk_intel_deliveries(services.pjsk_intel, settings)
         )
-        yield
-        pump_task.cancel()
+        try:
+            yield
+        finally:
+            pump_task.cancel()
+            await asyncio.gather(pump_task, return_exceptions=True)
 
     application = FastAPI(
         title="抽派生",

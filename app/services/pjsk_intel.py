@@ -22,7 +22,7 @@ import aiosqlite
 import httpx
 
 from app.config import Settings
-from .pjsk_intel_render import render_sheets
+from .pjsk_intel_render import OTHER_TOPICS, other_sections, render_sheets
 
 logger = logging.getLogger(__name__)
 
@@ -111,11 +111,13 @@ TOPICS = {
     "music": ("music",),
     "pack": ("billing_pack",),
     "event": ("event", "campaign", "login_bonus", "mission", "virtual_live"),
-    "other": ("costume", "mysekai", "shop", "stamp", "honor", "profile_background",
-              "profile", "player_frame", "avatar", "penlight"),
+    "other": tuple(kind for kinds in OTHER_TOPICS.values() for kind in kinds),
+    **OTHER_TOPICS,
+    "furniture": ("mysekai",),
     "correction": ("correction",),
 }
-PAGE_SIZE = {"card": 1, "new_card": 1, "pack": 2, "event": 2, "gacha": 3, "music": 4, "other": 6, "correction": 12}
+PAGE_SIZE = {"card": 1, "new_card": 1, "pack": 2, "event": 2, "gacha": 3, "music": 4, "other": 6, "correction": 12,
+             **dict.fromkeys(OTHER_TOPICS, 6), "profile": 1, "furniture": 6}
 #: ``sending`` 租约超过该秒数视为进程崩溃残留，可被接管（§17.2）。
 LEASE_SECONDS = 300
 
@@ -185,15 +187,31 @@ def index_rows(report_id: str, report: dict):
         )
 
 
+REGIONS = {"sc": "国服", "jp": "日服"}
+
+
+def report_region(source: str) -> str:
+    if source == "preview:sc":
+        return "sc"
+    match = re.fullmatch(r"(?:master:(sc|jp)(?:-selftest|-replay)?|supplement:(sc|jp))", source or "")
+    if not match:
+        raise ValueError("不支持的更新来源")
+    return match[1] or match[2]
+
+
 class PjskIntelStore:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self.database_path = settings.database_path
         self.image_dir = settings.pjsk_intel_image_dir
         self.art_dir = Path(os.environ.get("PARO_PJSK_INTEL_ART_DIR", "/intel-art"))
+        self.jp_art_dir = Path(os.environ.get("PARO_PJSK_INTEL_JP_ART_DIR", "/intel-art-jp"))
         self.font_dir = Path(os.environ.get("PARO_PJSK_INTEL_FONT_DIR", "/intel-fonts"))
         # 生产容器内存 512 MB。图鉴全部特训图和排版缓冲区只保留一组。
         self._render_slots = asyncio.Semaphore(1)
+
+    def _art_dir(self, region):
+        return self.jp_art_dir if region == "jp" else self.art_dir
 
     async def initialize(self) -> None:
         Path(self.image_dir).mkdir(parents=True, exist_ok=True)
@@ -207,6 +225,7 @@ class PjskIntelStore:
     # -- 入库（§13.1）----------------------------------------------------------
     async def _append_art(self, connection, batch_id, report):
         """增量只写最新有效查询索引。历史原文、投递状态和 Master 游标不动。"""
+        region = report["region"]
         seen = await (await connection.execute(
             "SELECT 1 FROM pjsk_intel_art_receipts WHERE batch_id=?", (batch_id,)
         )).fetchone()
@@ -217,7 +236,7 @@ class PjskIntelStore:
             "COALESCE(h.data_version,json_extract(r.public_json,'$.data_version'),''),"
             "COALESCE(h.summary,r.summary) FROM pjsk_intel_reports r "
             "LEFT JOIN pjsk_intel_query_revisions h ON h.report_id=r.report_id "
-            "WHERE r.source='master:sc' ORDER BY r.created_at DESC,r.rowid DESC LIMIT 1"
+            "WHERE r.source=? ORDER BY r.created_at DESC,r.rowid DESC LIMIT 1", (f"master:{region}",)
         )).fetchone()
         if not target:
             raise ValueError("尚无可补图的正式报告")
@@ -243,9 +262,11 @@ class PjskIntelStore:
             except ImportError:
                 # 独立启动 Web 未挂载管线时，仍允许静默补图，保留可用的查询入口。
                 logger.warning("未挂载 intel，补图摘要降级为分类快捷指令")
-                summary = f"国服更新 {version}\n看卡池　看卡　看歌　看礼包　看活动　看其他　看修正"
+                prefix = "日服" if region == "jp" else ""
+                commands = "　".join(prefix + cmd for cmd in "看卡池 看卡 看歌 看礼包 看活动 看其他 看修正".split())
+                summary = f"{REGIONS[region]}更新 {version}\n{commands}"
             else:
-                summary = indexed_report(version, 0, items).summary
+                summary = indexed_report(version, 0, items, region=region).summary
             await connection.execute(
                 "INSERT INTO pjsk_intel_query_revisions(report_id,revision_id,data_version,summary,counts) "
                 "VALUES (?,?,?,?,?) ON CONFLICT(report_id) DO UPDATE SET summary=excluded.summary,counts=excluded.counts",
@@ -257,15 +278,19 @@ class PjskIntelStore:
     async def ingest(self, payload: dict) -> dict:
         """幂等入库；已存在的 report_id 直接返回 duplicate。"""
         report = payload["report"]
+        source = report.get("source")
+        if not isinstance(source, str) or report_region(source) != report.get("region"):
+            raise ValueError("报告来源与区服不匹配")
+        region = report["region"]
         report_id = payload["report_id"]
         async with self._connect() as connection:
             # worker 可能在入库后丢失 HTTP 回包。重试时生成时间变化，不应再排一条推送。
             await connection.execute("BEGIN IMMEDIATE")
-            if report.get("source") == "supplement:sc":
+            if source.startswith("supplement:"):
                 return await self._append_art(connection, report_id, report)
             cursor = await connection.execute(
                 "SELECT report_id FROM pjsk_intel_reports WHERE report_id = ? OR "
-                "(source = 'master:sc' AND ? = 'master:sc' AND json_extract(public_json, '$.from_sha') IS ? "
+                "(source = ? AND source IN ('master:sc','master:jp') AND json_extract(public_json, '$.from_sha') IS ? "
                 "AND json_extract(public_json, '$.to_sha') = ?)",
                 (report_id, report.get("source"), report.get("from_sha"), report.get("to_sha")),
             )
@@ -299,7 +324,7 @@ class PjskIntelStore:
                     report_id,
                     payload.get("run_id"),
                     str(report.get("source") or ""),
-                    str(report.get("title") or "国服更新"),
+                    str(report.get("title") or REGIONS[region] + "更新"),
                     str(report.get("summary") or ""),
                     json.dumps(
                         _counts(report), ensure_ascii=False, separators=(",", ":")
@@ -340,6 +365,8 @@ class PjskIntelStore:
     async def record_run(
         self, source: str, run_id: str, from_sha: str | None, to_sha: str, status: str, error: str | None
     ) -> None:
+        if source == "master:jp":
+            run_id = "jp:" + run_id
         async with self._connect() as connection:
             await connection.execute(
                 "INSERT INTO pjsk_intel_runs"
@@ -372,26 +399,30 @@ class PjskIntelStore:
             await connection.commit()
 
     # -- 查询（§13.3）-----------------------------------------------------------
-    async def latest_report(self) -> dict | None:
+    async def latest_report(self, region="sc") -> dict | None:
         async with self._connect() as connection:
             cursor = await connection.execute(
                 "SELECT r.*, d.status AS delivery_status, d.message_id, h.summary, h.counts"
                 " FROM pjsk_intel_reports r"
                 " LEFT JOIN pjsk_intel_query_revisions h ON h.report_id = r.report_id"
                 " LEFT JOIN pjsk_intel_deliveries d ON d.report_id = r.report_id"
-                " WHERE r.source = 'master:sc'"
-                " ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1"
+                " WHERE r.source = ?"
+                " ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1", (f"master:{region}",)
             )
             row = await cursor.fetchone()
             return _report_row(row)
 
-    async def details(self, category: str, version: str, page: int | None = None) -> dict | None:
+    async def details(self, category: str, version: str, page: int | None = None, *, region="sc") -> dict | None:
         """先固定当期报告，再筛分类。无页码取全部，显式页码取详情。"""
+        if category == "furniture":  # legacy clients
+            category = "world"
         kinds = TOPICS[category]
         match = "e.entity_type IN (" + ",".join("?" for _ in kinds) + ")"
         if category == "new_card":
             match += " AND e.change_type = 'added' AND e.entity_id NOT LIKE 'preview:%'"
-        source = "preview:sc" if version == "预告" else "master:sc"
+        if version == "预告" and region != "sc":
+            return None
+        source = "preview:sc" if version == "预告" else f"master:{region}"
         selected = "" if source == "preview:sc" else version
         size = PAGE_SIZE[category]
         async with self._connect() as connection:
@@ -419,37 +450,61 @@ class PjskIntelStore:
                 query += " LIMIT ? OFFSET ?"
                 params = (*params, size, (page - 1) * size)
             rows = await (await connection.execute(query, params)).fetchall()
+            pools = {}
+            if category == "card" and page is None:
+                # Only use the same report. A card's release date is not its pool's opening time.
+                records = await (await connection.execute(
+                    "SELECT payload FROM pjsk_intel_entities WHERE report_id=? AND entity_type='gacha'",
+                    (row[0],),
+                )).fetchall()
+                for record in records:
+                    pool = json.loads(record[0])
+                    pools.setdefault(pool["title"], []).append(pool)
             previous = None
-            if not total and source == "master:sc" and not selected:
+            if not total and source == f"master:{region}" and not selected:
                 previous = await (await connection.execute(
                     "SELECT r.data_version FROM pjsk_intel_query_reports r "
-                    "WHERE r.source='master:sc' AND r.data_version IS NOT NULL "
+                    "WHERE r.source=? AND r.data_version IS NOT NULL "
                     f"AND EXISTS (SELECT 1 FROM pjsk_intel_entities e WHERE e.report_id=r.report_id AND {match}) "
-                    "ORDER BY r.created_at DESC,r.seq DESC LIMIT 1", kinds,
+                    "ORDER BY r.created_at DESC,r.seq DESC LIMIT 1", (source, *kinds),
                 )).fetchone()
         items = [json.loads(entry[0]) for entry in rows]
+        for item in items:
+            if item["entity_type"] == "costume":
+                item["details"] = [s for s in item.get("details") or [] if not s.startswith(("部位：", "稀有度："))]
         if category == "gacha":
             for item in items:
-                item["details"] = [_price_only(s) for s in item.get("details") or []]
-        if category == "pack" and items:
+                lines = [_price_only(s) for s in item.get("details") or []]
+                # Old reports contain display picks only, not the full lineup.
+                item["details"] = [s for s in lines if not (s.startswith("精选：") and
+                    len(re.split(r"、(?=(?:\d星|生日限定)\s)", s[3:])) >= (5 if s.startswith("精选：生日限定") else 6))]
+        if category == "pack" and items and region == "sc":
             await asyncio.to_thread(_pack_prices, items, self.art_dir)
         payload = {
-            "version": row[2] or "", "created_at": row[1], "source": source,
-            "page": page, "page_size": size, "pages": (total + size - 1) // size, "total": total,
+            "version": row[2] or "", "created_at": row[1], "source": source, "region": region,
+            "query_version": version, "page": page, "page_size": size, "pages": (total + size - 1) // size, "total": total,
             "items": items, "previous_version": previous[0] if previous else None,
         }
+        if category == "other" and page is None:
+            payload["sections"] = other_sections(payload)
         if items:
             async with self._render_slots:
+                if pools:
+                    payload["card_pools"] = pools
                 await asyncio.to_thread(self._render_details, category, payload)
+                payload.pop("card_pools", None)
         return payload
 
     def _render_details(self, category, payload):
         items = payload["items"]
         # 超大批次（如数百条日期修正）用合并转发的文字清单，不截断数据。
-        if len(items) > 150:
+        if len(items) > 150 and not payload.get("sections"):
             return
         try:
-            self._attach_art(items)
+            if not payload.get("sections"):
+                pools = [pool for group in payload.get("card_pools", {}).values() for pool in group
+                         if pool.get("scope")]
+                self._attach_art(items, payload.get("region", "sc"), pools=pools)
             sheets = render_sheets(category, payload, self.font_dir)
             if sheets and sum(map(len, sheets)) <= 10 * 1024 * 1024:
                 encoded = [base64.b64encode(sheet).decode("ascii") for sheet in sheets]
@@ -458,7 +513,7 @@ class PjskIntelStore:
                 else:
                     payload["sheets"] = encoded
         except Exception:
-            logger.exception("国服更新排版失败，改用文字")
+            logger.exception("更新排版失败，改用文字")
         finally:
             # 不把原始配图和渲染结果一起发给 Bot，也不在失败时塞进几十张散图。
             for item in items:
@@ -466,14 +521,15 @@ class PjskIntelStore:
                     item.pop("images", None)
                 item.pop("art_kinds", None)
                 item.pop("pick_images", None)
+                item.pop("scope_images", None)
                 item.pop("decorations", None)
 
-    def _attach_art(self, items: list[dict]) -> None:
+    def _attach_art(self, items: list[dict], region="sc", *, pools=()) -> None:
         cache = {}
         def read(kind, name):
             key = hashlib.sha256(f"{kind}:{name}".encode()).hexdigest()
             if key not in cache:
-                path = self.art_dir / f"{key}.jpg"
+                path = self._art_dir(region) / f"{key}.jpg"
                 cache[key] = None
                 try:
                     if 0 < path.stat().st_size <= 1024 * 1024:
@@ -482,6 +538,12 @@ class PjskIntelStore:
                     pass
             return cache[key]
 
+        for obj in (*pools, *items):
+            markers = (obj.get("scope") or {}).get("cards") or []
+            if markers:
+                images = [read("card", c["name"]) for c in markers]
+                if all(images):
+                    obj["scope_images"] = images
         for obj in items:
             art, kinds = [], []
             for asset in obj.get("assets") or []:
@@ -499,7 +561,9 @@ class PjskIntelStore:
                     obj.setdefault("pick_images", []).append(read(kind, name) if name else None)
                     continue
                 if not name or kind not in ("card", "card_trained", "music_jacket", "gacha_banner",
-                                            "billing_product", "event_banner", "login_bonus_banner"):
+                                             "billing_product", "event_banner", "login_bonus_banner",
+                                             "icon_stamp", "avatar_costume", "avatar_coordinate",
+                                             "avatar_accessory", "avatar_motion", "player_frame", "penlight"):
                     continue
                 if kind.startswith("card") and obj["entity_type"] != "card":
                     continue
@@ -512,7 +576,7 @@ class PjskIntelStore:
             obj["images"] = art
             obj["art_kinds"] = kinds
 
-    async def history(self, limit: int = 10) -> list[dict]:
+    async def history(self, limit: int = 10, *, region="sc") -> list[dict]:
         async with self._connect() as connection:
             cursor = await connection.execute(
                 "SELECT r.report_id, r.title, COALESCE(h.summary,r.summary), COALESCE(h.counts,r.counts), r.created_at,"
@@ -520,12 +584,12 @@ class PjskIntelStore:
                 " FROM pjsk_intel_reports r"
                 " LEFT JOIN pjsk_intel_query_revisions h ON h.report_id = r.report_id"
                 " LEFT JOIN pjsk_intel_deliveries d ON d.report_id = r.report_id"
-                " WHERE r.source IN ('master:sc','preview:sc')"
+                " WHERE r.source IN (?,?)"
                 " ORDER BY r.created_at DESC, r.rowid DESC LIMIT ?",
-                (max(1, min(50, limit)),),
+                (f"master:{region}", f"preview:{region}", max(1, min(50, limit))),
             )
             rows = await cursor.fetchall()
-            return [_history_row(row) for row in rows]
+            return [dict(_history_row(row), region=region) for row in rows]
 
     async def source_state(self, source: str | None = None) -> dict:
         async with self._connect() as connection:
@@ -543,19 +607,20 @@ class PjskIntelStore:
             row = await cursor.fetchone()
             return dict(row) if row else {}
 
-    async def health(self) -> dict:
+    async def health(self, region="sc") -> dict:
         async with self._connect() as connection:
             cursor = await connection.execute(
-                "SELECT status, COUNT(*) AS n FROM pjsk_intel_deliveries GROUP BY status"
+                "SELECT d.status, COUNT(*) FROM pjsk_intel_deliveries d JOIN pjsk_intel_reports r "
+                "ON r.report_id=d.report_id WHERE r.source LIKE ? GROUP BY d.status", (f"%:{region}%",)
             )
             queue = {row[0]: row[1] for row in await cursor.fetchall()}
             cursor = await connection.execute(
-                "SELECT COUNT(*) FROM pjsk_intel_reports"
+                "SELECT COUNT(*) FROM pjsk_intel_reports WHERE source LIKE ?", (f"%:{region}%",)
             )
             (reports,) = await cursor.fetchone()
         return {"ok": True, "queue": queue, "reports": reports}
 
-    async def overview(self, version: str = "", *, original_id: str = "") -> dict | None:
+    async def overview(self, version: str = "", *, original_id: str = "", region="sc") -> dict | None:
         """查询按版本选择，投递绑定原报告 ID。始终读取同一份有效索引中的摘要和条目。"""
         async with self._connect() as db:
             await db.execute("BEGIN")
@@ -564,52 +629,61 @@ class PjskIntelStore:
                 "COALESCE(h.summary,r.summary) FROM pjsk_intel_query_reports q "
                 "JOIN pjsk_intel_reports r ON r.rowid=q.seq "
                 "LEFT JOIN pjsk_intel_query_revisions h ON h.report_id=r.report_id "
-                "WHERE q.source='master:sc' AND (?='' OR q.data_version=?) "
+                "WHERE q.source=? AND (?='' OR q.data_version=?) "
                 "AND (?='' OR r.report_id=?) ORDER BY q.created_at DESC,q.seq DESC LIMIT 1",
-                (version, version, original_id, original_id),
+                (f"master:{region}", version, version, original_id, original_id),
             )).fetchone()
             if not row:
                 return None
             rows = await (await db.execute(
                 "SELECT payload FROM pjsk_intel_entities WHERE report_id=? ORDER BY rowid", (row[0],)
             )).fetchall()
-        result = {"version": row[1] or "", "summary": row[3], "image_png_base64": None}
+        result = {"region": region, "version": row[1] or "", "summary": row[3], "image_png_base64": None}
         if rows:
             try:
                 async with self._render_slots:
-                    picture = await asyncio.to_thread(self._overview_png, row[1] or "", row[2] or 0, rows)
+                    args = (row[1] or "", row[2] or 0, rows)
+                    picture = await asyncio.to_thread(self._overview_png, *args, region=region)
                 result["image_png_base64"] = base64.b64encode(picture).decode("ascii")
             except Exception:
-                logger.exception("国服总览渲染失败，保留文字通知")
+                logger.exception("总览渲染失败，保留文字通知")
         return result
 
-    def _overview_png(self, version, detected_at, rows):
+    def _overview_png(self, version, detected_at, rows, region="sc"):
         from intel.render.overview import indexed_report, overview_png
 
         items = [json.loads(row[0]) for row in rows]
-        _pack_prices([item for item in items if item["entity_type"] == "billing_pack"], self.art_dir)
+        if region == "sc":
+            _pack_prices([item for item in items if item["entity_type"] == "billing_pack"], self.art_dir)
         for item in items:
             if item["entity_type"] == "gacha":
                 item["details"] = [_price_only(s) for s in item.get("details", [])]
-        report = indexed_report(version, detected_at, items)
-        return overview_png(report, self.art_dir, self.font_dir)
+        report = indexed_report(version, detected_at, items, region=region)
+        return overview_png(report, self._art_dir(region), self.font_dir)
 
     async def push_payload(self, report_id, summary):
-        payload = {"report_id": report_id, "summary": summary, "image_png_base64": None}
-        overview = await self.overview(original_id=report_id)
+        async with self._connect() as db:
+            row = await (await db.execute(
+                "SELECT source FROM pjsk_intel_reports WHERE report_id=?", (report_id,)
+            )).fetchone()
+        if not row:
+            raise ValueError("报告不存在")
+        region = report_region(row[0])
+        payload = {"region": region, "report_id": report_id, "summary": summary, "image_png_base64": None}
+        overview = await self.overview(original_id=report_id, region=region)
         if overview is not None:
             payload["summary"] = overview["summary"]
             payload["image_png_base64"] = overview["image_png_base64"]
         else:
             # 仅手动回放、手动预告、自检沿用上传图片，正式图必须和当前索引一致。
-            path = await self.report_image(report_id, for_push=True)
+            path = await self.report_image(report_id, for_push=True, region=region)
             if path is not None:
                 data = await asyncio.to_thread(path.read_bytes)
                 if len(data) <= 9_000_000:
                     payload["image_png_base64"] = base64.b64encode(data).decode("ascii")
         return payload
 
-    async def report_image(self, report_id: str, *, for_push: bool = False) -> Path | None:
+    async def report_image(self, report_id: str, *, for_push: bool = False, region="sc") -> Path | None:
         async with self._connect() as connection:
             cursor = await connection.execute(
                 "SELECT image_path, image_expires_at, source FROM pjsk_intel_reports"
@@ -617,7 +691,7 @@ class PjskIntelStore:
                 (report_id,),
             )
             row = await cursor.fetchone()
-        if not row or not row[0] or (for_push and row[2] == "master:sc"):
+        if not row or not row[0] or report_region(row[2]) != region or (for_push and row[2] == f"master:{region}"):
             return None
         path = Path(row[0])
         if row[1] and int(row[1]) < time.time():
@@ -650,6 +724,15 @@ class PjskIntelStore:
             )
             await connection.commit()
         return row["report_id"], row["target"], row["summary"]
+
+    async def skip_delivery(self, report_id: str, target: str) -> None:
+        # An unsubscribed notification becomes query-only, with no fake OneBot receipt.
+        async with self._connect() as db:
+            await db.execute(
+                "DELETE FROM pjsk_intel_deliveries WHERE report_id=? AND target=? AND status='sending'",
+                (report_id, target),
+            )
+            await db.commit()
 
     async def finish_delivery(self, report_id: str, target: str, message_id: str) -> None:
         async with self._connect() as connection:
@@ -764,7 +847,9 @@ async def pump_deliveries(store: PjskIntelStore, settings: Settings) -> None:
             if not isinstance(body, dict):
                 raise ValueError("机器人回执格式错误")
             receipt = body.get("message_id")
-            if response.status_code == 200 and body.get("ok") and receipt is not None and str(receipt).strip():
+            if response.status_code == 200 and body.get("ok") and body.get("skipped") == "unsubscribed":
+                await store.skip_delivery(report_id, target)
+            elif response.status_code == 200 and body.get("ok") and receipt is not None and str(receipt).strip():
                 await store.finish_delivery(report_id, target, str(receipt))
                 logger.info("pjsk-intel 投递完成 report=%s message_id=%s", report_id[:12], receipt)
             elif response.status_code == 409:

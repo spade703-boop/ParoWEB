@@ -31,6 +31,7 @@ services:
       - ./content:/app/content:ro
       - ${PARO_BOT_DATA_DIR:-/akito_bot/data}:/bot-data:ro
       - /data/pjsk-intel/asset-cache/details:/intel-art:ro
+      - /data/pjsk-intel/jp/asset-cache/details:/intel-art-jp:ro
       # 正式投递和总览查询直接复用管线的摘要与浅色模板。
       - ${PARO_MYSEKAI_PIPELINE_DIR:-../mysekai-re-pipeline}/intel:/app/intel:ro
       - ${PARO_MYSEKAI_PIPELINE_DIR:-../mysekai-re-pipeline}/service/fonts:/intel-fonts:ro
@@ -54,7 +55,7 @@ services:
 
   # 国服 Master 更新雷达（PJSK_INTEL_WORK_PLAN.md §15）：自动轮询、渲染、入库；
   # 推送由 ParoWEB 发布队列 → AkitoBot 完成，worker 本身不映射端口。
-  pjsk-intel-worker:
+  pjsk-intel-worker: &intel-worker
     image: mysekai-re-pipeline:local
     container_name: pjsk-intel-worker
     restart: unless-stopped
@@ -69,7 +70,8 @@ services:
       - sc
       - --interval
       - "60"
-    environment:
+    environment: &intel-environment
+      PJSK_INTEL_REGION: sc
       PJSK_INTEL_ROOT: /app/data
       PJSK_INTEL_PARO_BASE: http://paro-web:8000
       PJSK_INTEL_INGEST_TOKEN: ${PARO_PJSK_INTEL_INGEST_TOKEN}
@@ -97,6 +99,21 @@ services:
       options:
         max-size: 10m
         max-file: "3"
+
+  # 独立巡检进程，沿用同一接收接口。JP Worker 自动在根目录下追加 jp/。
+  pjsk-intel-worker-jp:
+    <<: *intel-worker
+    container_name: pjsk-intel-worker-jp
+    volumes:
+      - /data/pjsk-intel:/app/data
+      # Read-only name references for matching JP shop labels.
+      - ${PARO_MYSEKAI_PIPELINE_DIR:-../mysekai-re-pipeline}/master/sc:/app/master/sc:ro
+    command: ["python", "-m", "intel.worker", "--region", "jp", "--interval", "60"]
+    environment:
+      <<: *intel-environment
+      PJSK_INTEL_REGION: jp
+      PJSK_INTEL_SHADOW: ${PJSK_INTEL_JP_SHADOW:-0}
+    mem_limit: 1536m
 
   mysekai-parser:
     build:
